@@ -4,17 +4,19 @@ import json
 import logging
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import and_, func, select, update
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import String as SAString
+from sqlalchemy import and_, cast, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from app.api.v1.deps import AuthUser, DBSession, require_permission
 from app.db.rls import TenantDBSession
 from app.models.alert import Alert
+from app.services import dlp_finding as dlp_finding_svc
 from app.services.alert_bulk_close import (
     DEFAULT_MAX_COUNT,
     MAX_BULK_CLOSE_LIMIT,
@@ -22,6 +24,7 @@ from app.services.alert_bulk_close import (
     BulkCloseOverMatch,
     bulk_close_alerts,
 )
+from app.services.alert_entity_filter import AlertEntityType, entity_filter
 from app.services.alert_queue import (
     AlertAlreadyClaimedError,
     AlertNotFoundError,
@@ -801,12 +804,39 @@ async def list_alerts(
     ),
     severity: str | None = Query(default=None),
     status: str | None = Query(default=None),
+    unresolved_only: bool = Query(
+        default=False,
+        description="Restrict to unresolved alerts (alert_status.unresolved_filter: any "
+        "status that is not terminal). Dashboard tiles deep-link with this so the "
+        "clicked number and the resulting list answer the same question.",
+    ),
+    created_within_hours: Annotated[
+        int | None,
+        Query(ge=1, le=8760, description="Alerts created within the last N hours (created_at, not event_time)."),
+    ] = None,
+    disposition: str | None = Query(
+        default=None,
+        description="Exact-match on the triage disposition (e.g. 'needs_review'). "
+        "Composable with `status`; the operator queue uses status-less + "
+        "disposition=needs_review to span new+triaged escalated rows.",
+    ),
     category: str | None = Query(default=None),
     assigned_to_me: bool = Query(default=False),
     search: str | None = Query(default=None),
     min_confidence: int | None = Query(default=None, ge=0, le=100),
     confidence_label: str | None = Query(default=None),
     sort: Literal["newest", "priority"] = Query(default="newest"),
+    event_since: Annotated[AwareDatetime | None, Query(description="Inclusive event_time lower bound")] = None,
+    event_until: Annotated[AwareDatetime | None, Query(description="Exclusive event_time upper bound")] = None,
+    hostname: Annotated[str | None, Query(min_length=1, max_length=255)] = None,
+    entity_type: Annotated[
+        AlertEntityType | None,
+        Query(description="Optional entity kind. Requires entity_value; omit to match any supported kind."),
+    ] = None,
+    entity_value: Annotated[
+        str | None,
+        Query(min_length=1, max_length=2048, description="Exact, case-sensitive entity value; surrounding whitespace is trimmed."),
+    ] = None,
 ) -> AlertListResponse:
     """List alerts for the current tenant with filtering and pagination.
 
@@ -854,14 +884,56 @@ async def list_alerts(
 
     filters = [Alert.tenant_id == current_user.tenant_id]
 
+    if entity_type is not None and entity_value is None:
+        raise HTTPException(status_code=400, detail="entity_type requires entity_value")
+    if entity_value is not None:
+        entity_value = entity_value.strip()
+        if not entity_value:
+            raise HTTPException(status_code=422, detail="entity_value must not be blank")
+        filters.append(entity_filter(entity_value, entity_type))
+
+    if event_since is not None and event_until is not None and event_since >= event_until:
+        raise HTTPException(status_code=400, detail="event_since must precede event_until")
+    if event_since is not None:
+        filters.append(Alert.event_time >= event_since)
+    if event_until is not None:
+        filters.append(Alert.event_time < event_until)
+    if hostname is not None:
+        # Production fusion writes entities; older imports may use affected_hosts.
+        filters.append(or_(Alert.entities.contains([{"type": "host", "value": hostname}]), Alert.affected_hosts.contains([hostname])))
+
     if severity:
         filters.append(Alert.severity == severity)
     if status:
         filters.append(Alert.status == status)
+    if unresolved_only:
+        filters.append(unresolved_filter(Alert.status))
+    if created_within_hours is not None:
+        # Same timestamp column as /alerts/stats new_last_24h; event_since
+        # intentionally filters event_time and cannot represent this counter.
+        filters.append(Alert.created_at >= datetime.now(UTC) - timedelta(hours=created_within_hours))
+    if disposition:
+        filters.append(Alert.disposition == disposition)
     if category:
         filters.append(Alert.category == category)
     if assigned_to_me:
         filters.append(Alert.assigned_to_id == current_user.user_id)
+    if search:
+        # Free-text over the columns an analyst pastes into search: alert id,
+        # title, rule name/id, entity-ish fields. ILIKE so case never bites;
+        # `%` wrapped for substring matching. Cast id to text because the box
+        # accepts pasted UUIDs.
+        pattern = f"%{search.strip()}%"
+        filters.append(
+            or_(
+                Alert.title.ilike(pattern),
+                Alert.description.ilike(pattern),
+                Alert.rule_name.ilike(pattern),
+                Alert.rule_id.ilike(pattern),
+                Alert.category.ilike(pattern),
+                cast(Alert.id, SAString).ilike(pattern),
+            )
+        )
     if min_confidence is not None:
         filters.append(Alert.confidence >= min_confidence)
     if confidence_label is not None:
@@ -897,7 +969,7 @@ async def list_alerts(
 
     # Fetch. `created_at` is always the final key so the order is total and
     # paging cannot repeat or skip a row.
-    order_by = [Alert.created_at.desc()]
+    order_by = [Alert.created_at.desc(), Alert.id.desc()]
     if sort == "priority":
         order_by.insert(0, severity_rank_expr().asc())
 
@@ -921,7 +993,6 @@ async def get_alert_stats(
     db: DBSession,
 ) -> AlertStatsResponse:
     """Get alert statistics for the dashboard."""
-    from datetime import timedelta
 
     tenant_filter = Alert.tenant_id == current_user.tenant_id
 
@@ -989,6 +1060,32 @@ async def get_alert_queue(
         page=page,
         page_size=page_size,
     )
+
+
+@router.get("/{alert_id}/dlp-finding", summary="The alert's normalized DLP finding, if it is one")
+async def get_alert_dlp_finding(
+    alert_id: uuid.UUID,
+    db: DBSession,
+    current_user: Annotated[AuthUser, Depends(require_permission("alerts:read"))],
+) -> dict[str, Any]:
+    """One vocabulary over Netskope, Purview-via-Defender and the M365 audit
+    trail: policy, rule, data classes, file, channel, destination and
+    its class, what the DLP product itself did, user and device.
+
+    ``finding: null`` is the honest answer for an alert that is not a DLP
+    event or whose source has no profile — a finding is never synthesized.
+    """
+    row = (
+        await db.execute(
+            text("SELECT connector_type, raw_event FROM alerts WHERE id = :alert_id AND tenant_id = :tenant_id"),
+            {"alert_id": str(alert_id), "tenant_id": str(current_user.tenant_id)},
+        )
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    raw = row.raw_event if isinstance(row.raw_event, dict) else {}
+    finding = dlp_finding_svc.normalise(str(row.connector_type or ""), raw)
+    return {"alert_id": str(alert_id), "finding": finding.as_dict() if finding else None}
 
 
 @router.get("/{alert_id}", response_model=AlertDetailResponse)

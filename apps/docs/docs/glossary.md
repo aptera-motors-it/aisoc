@@ -11,7 +11,7 @@ alphabetized within each group.
 ## Core platform
 
 **AiSOC** — Open-source AI Security Operations Center. The agent itself is
-MIT-licensed and self-hostable, with a public eval harness gating every PR
+AGPL-3.0-licensed and self-hostable, with a public eval harness gating every PR
 that touches the substrate.
 
 **Ambient Copilot** — Context-aware suggestion strip that appears on every
@@ -27,7 +27,7 @@ API (EDR, SIEM, cloud, IAM, SaaS, VCS, network) and pushes normalized OCSF
 records into the ingest spine. See the [connector catalog](./connectors).
 
 **Detection rule** — A query (Sigma / YARA / KQL / EQL) that fires an
-alert when matching events are seen. AiSOC's library holds 7,407 rules on
+alert when matching events are seen. AiSOC's library holds 7,408 rules on
 disk, of which 2,966 are **executable** (see below) — 1,196 native and 1,770
 translated from SigmaHQ. Every imported rule is tagged with provenance.
 

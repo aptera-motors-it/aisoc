@@ -1,7 +1,9 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import type { AttackChainTimeline, Case } from '@/lib/api';
 import { __setDemoModeForTests } from '@/lib/demoMode';
+import { NavigationTestProvider } from '@/test/NavigationTestProvider';
 
 // We mock SWR rather than the real network layer so the test stays
 // hermetic and so we can exercise both the loaded and fallback paths.
@@ -57,6 +59,14 @@ vi.mock('swr', () => ({
         mutate: vi.fn(async () => undefined),
       };
     }
+    if (Array.isArray(key) && key[0] === 'case:related') {
+      return {
+        data: { related: [], limit: 20, has_more: false },
+        error: undefined,
+        isLoading: false,
+        mutate: vi.fn(async () => undefined),
+      };
+    }
     // Default: case workspace fetch.
     return {
       data: swrState.caseData,
@@ -76,13 +86,14 @@ vi.mock('next/link', () => ({
   ),
 }));
 
-const searchParamsState = vi.hoisted(() => ({ params: new URLSearchParams() }));
-
-vi.mock('next/navigation', () => ({
-  useSearchParams: () => searchParamsState.params,
-  useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
-  usePathname: () => '/cases/INC-001',
-}));
+vi.mock('next/navigation', async () => {
+  const actual = await vi.importActual<typeof import('next/navigation')>('next/navigation');
+  return {
+    ...actual,
+    useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
+    usePathname: () => '/cases/INC-001',
+  };
+});
 
 vi.mock('react-hot-toast', () => {
   const fn = vi.fn();
@@ -115,6 +126,10 @@ vi.mock('@/components/copilot/ContextualActions', () => ({
 
 import { CaseWorkspace } from './CaseWorkspace';
 
+function renderWorkspace() {
+  return render(<CaseWorkspace caseId="INC-001" />, { wrapper: NavigationTestProvider });
+}
+
 const fakeCase: Case = {
   id: 'INC-001',
   title: 'Suspected lateral movement from finance subnet',
@@ -140,7 +155,7 @@ describe('CaseWorkspace', () => {
     swrState.attackChainData = undefined;
     swrState.attackChainError = undefined;
     swrState.attackChainLoading = false;
-    searchParamsState.params = new URLSearchParams();
+    window.history.replaceState(null, '', '/cases/INC-001');
   });
 
   afterEach(() => {
@@ -148,8 +163,14 @@ describe('CaseWorkspace', () => {
     __setDemoModeForTests(null);
   });
 
+  it('shows related cases in the case overview', () => {
+    renderWorkspace();
+    expect(screen.getByRole('region', { name: 'Related cases' })).toBeInTheDocument();
+    expect(screen.getByText('No related cases found')).toBeInTheDocument();
+  });
+
   it('renders the case header with title, severity, and MITRE chips', () => {
-    render(<CaseWorkspace caseId="INC-001" />);
+    renderWorkspace();
 
     expect(
       screen.getByRole('heading', { level: 1, name: /lateral movement from finance subnet/i }),
@@ -176,7 +197,7 @@ describe('CaseWorkspace', () => {
     swrState.caseData = undefined;
     swrState.caseError = new Error('fetch failed');
 
-    render(<CaseWorkspace caseId="INC-001" />);
+    renderWorkspace();
 
     expect(
       screen.getByRole('heading', { level: 1, name: /lateral movement from finance subnet/i }),
@@ -184,16 +205,66 @@ describe('CaseWorkspace', () => {
     expect(screen.getByText(/demo data — writes disabled/i)).toBeInTheDocument();
   });
 
+  describe('URL-selected tabs', () => {
+    it('opens the linked ledger panel directly', () => {
+      window.history.replaceState(null, '', '/cases/INC-001?tab=ledger');
+
+      renderWorkspace();
+
+      expect(screen.getByTestId('investigation-ledger')).toBeInTheDocument();
+      expect(screen.queryByRole('complementary', { name: 'Linked alerts' })).not.toBeInTheDocument();
+    });
+
+    it.each(['', '?tab=', '?tab=unknown'])('falls back to overview for %s', (query) => {
+      window.history.replaceState(null, '', `/cases/INC-001${query}`);
+
+      renderWorkspace();
+
+      expect(screen.getByRole('complementary', { name: 'Linked alerts' })).toBeInTheDocument();
+      expect(screen.queryByTestId('investigation-ledger')).not.toBeInTheDocument();
+    });
+
+    it('follows query-only navigation without remounting the workspace', () => {
+      renderWorkspace();
+      expect(screen.getByRole('complementary', { name: 'Linked alerts' })).toBeInTheDocument();
+
+      act(() => window.history.pushState(null, '', '/cases/INC-001?tab=ledger'));
+
+      expect(screen.getByTestId('investigation-ledger')).toBeInTheDocument();
+      expect(screen.queryByRole('complementary', { name: 'Linked alerts' })).not.toBeInTheDocument();
+
+      act(() => window.history.replaceState(null, '', '/cases/INC-001?tab=unknown'));
+
+      expect(screen.getByRole('complementary', { name: 'Linked alerts' })).toBeInTheDocument();
+      expect(screen.queryByTestId('investigation-ledger')).not.toBeInTheDocument();
+    });
+
+    it('writes tab clicks to the URL while retaining the lookback, other parameters and hash', async () => {
+      window.history.replaceState(null, '', '/cases/INC-001?tab=ledger&window=72h&source=alerts#notes');
+      renderWorkspace();
+
+      await userEvent.click(screen.getByRole('button', { name: /^report$/i }));
+
+      expect(screen.getByText(/No report yet/i)).toBeInTheDocument();
+      const url = new URL(window.location.href);
+      expect(url.pathname).toBe('/cases/INC-001');
+      expect(url.searchParams.get('tab')).toBe('report');
+      expect(url.searchParams.get('window')).toBe('72h');
+      expect(url.searchParams.get('source')).toBe('alerts');
+      expect(url.hash).toBe('#notes');
+    });
+  });
+
   describe('attack-chain panel', () => {
     beforeEach(() => {
       // Force the attack-chain tab to render by setting ?tab=attack-chain.
-      searchParamsState.params = new URLSearchParams('tab=attack-chain');
+      window.history.replaceState(null, '', '/cases/INC-001?tab=attack-chain');
     });
 
     it('renders an empty state when the backend returns no chain', () => {
       swrState.attackChainData = null;
 
-      render(<CaseWorkspace caseId="INC-001" />);
+      renderWorkspace();
 
       expect(screen.getByText(/no attack chain yet/i)).toBeInTheDocument();
     });
@@ -202,7 +273,7 @@ describe('CaseWorkspace', () => {
       swrState.attackChainData = undefined;
       swrState.attackChainError = new Error('boom');
 
-      render(<CaseWorkspace caseId="INC-001" />);
+      renderWorkspace();
 
       expect(screen.getByText(/failed to load attack chain/i)).toBeInTheDocument();
     });
@@ -214,19 +285,25 @@ describe('CaseWorkspace', () => {
         tenantId: 'tenant-1',
         window: '24h',
         seedAlertId: 'alert-seed',
+        // The seed is NOT a chain link: the API scores every non-seed
+        // candidate. The fixture used to put it at chain[0], which is how
+        // the view came to label its top-ranked link "seed".
+        seedEventTime: now,
         chainSignature: 'sig-xyz',
         confidence: 0.82,
         generatedAt: now,
         chain: [
           {
-            alertId: 'alert-seed',
-            title: 'Seed — Suspicious PowerShell on FIN-WS-01',
+            // Ranked first, but it happened AFTER the link below it, so
+            // rank order and reading order genuinely differ here.
+            alertId: 'alert-3',
+            title: 'Credential dumping on FIN-WS-01',
             severity: 'critical',
-            eventTime: now,
+            eventTime: new Date('2026-05-15T00:12:00Z').toISOString(),
             score: 1.0,
-            distance: 0,
-            dtSeconds: 0,
-            sharedEntities: [],
+            distance: 1,
+            dtSeconds: 720,
+            sharedEntities: [{ kind: 'host', value: 'FIN-WS-01' }],
             mitreTechniques: ['T1059.001'],
             connectorType: 'edr',
             sourceEventIds: ['evt-1'],
@@ -247,19 +324,19 @@ describe('CaseWorkspace', () => {
         ],
         entityGraph: {
           nodes: [
-            { id: 'alert-seed', kind: 'alert', severity: 'critical', event_time: now },
+            { id: 'alert-3', kind: 'alert', severity: 'critical', event_time: now },
             { id: 'alert-2', kind: 'alert', severity: 'high' },
             { id: 'user:svc-finance', kind: 'user', label: 'svc-finance' },
           ],
-          edges: [{ source: 'alert-seed', target: 'alert-2', kind: 'shares_entity' }],
+          edges: [{ source: 'alert-3', target: 'alert-2', kind: 'shares_entity' }],
         },
       };
       swrState.attackChainData = timeline;
 
-      render(<CaseWorkspace caseId="INC-001" />);
+      renderWorkspace();
 
       // Both chain links should render.
-      expect(screen.getByText(/Seed — Suspicious PowerShell on FIN-WS-01/i)).toBeInTheDocument();
+      expect(screen.getByText(/Credential dumping on FIN-WS-01/i)).toBeInTheDocument();
       expect(screen.getByText(/Lateral SMB session to FIN-DB-02/i)).toBeInTheDocument();
 
       // Confidence is surfaced as a percentage to the analyst.
@@ -268,6 +345,23 @@ describe('CaseWorkspace', () => {
       // MITRE techniques from the chain should be visible.
       expect(screen.getByText('T1059.001')).toBeInTheDocument();
       expect(screen.getByText('T1021.002')).toBeInTheDocument();
+
+      // The list is read oldest-first even though the API ranked
+      // 'Credential dumping' (t+12m) above 'Lateral SMB' (t+5m).
+      const rendered = screen.getAllByText(
+        /Lateral SMB session to FIN-DB-02|Credential dumping on FIN-WS-01/i,
+      );
+      expect(rendered.map((n) => n.textContent)).toEqual([
+        'Lateral SMB session to FIN-DB-02',
+        'Credential dumping on FIN-WS-01',
+      ]);
+
+      // No chain row may claim to be the seed — the seed is not in the chain.
+      expect(screen.queryByText(/^seed$/i)).not.toBeInTheDocument();
+
+      // Deltas are signed from the seed rather than hidden behind a label.
+      expect(screen.getByText(/Δt \+5m/)).toBeInTheDocument();
+      expect(screen.getByText(/Δt \+12m/)).toBeInTheDocument();
     });
 
     // Helper: read the active window from the WindowSelector. The UI is a
@@ -287,10 +381,10 @@ describe('CaseWorkspace', () => {
       // selection survives reload via ?window=…. Mount with both the
       // tab AND window params set, and assert the WindowSelector is
       // showing the linked value rather than the default `24h`.
-      searchParamsState.params = new URLSearchParams('tab=attack-chain&window=72h');
+      window.history.replaceState(null, '', '/cases/INC-001?tab=attack-chain&window=72h');
       swrState.attackChainData = null;
 
-      render(<CaseWorkspace caseId="INC-001" />);
+      renderWorkspace();
 
       // The window selector must show 72h as the active choice. Since
       // `WindowSelector value={windowParam}` is bound directly to the
@@ -304,20 +398,20 @@ describe('CaseWorkspace', () => {
       // Just the tab, no window param → default `24h` (NOT the previous
       // `1h` default the PR shipped with; switched to 24h per review
       // because 1h showed an empty state for most realistic cases).
-      searchParamsState.params = new URLSearchParams('tab=attack-chain');
+      window.history.replaceState(null, '', '/cases/INC-001?tab=attack-chain');
       swrState.attackChainData = null;
 
-      const { unmount } = render(<CaseWorkspace caseId="INC-001" />);
+      const { unmount } = renderWorkspace();
       expect(readActiveWindow()).toBe('24h');
       unmount();
 
       // An obviously-invalid value must also fall back to the default
       // (defence-in-depth: the type guard refuses anything outside the
       // closed `AttackChainWindow` set), not crash the panel.
-      searchParamsState.params = new URLSearchParams('tab=attack-chain&window=900years');
+      window.history.replaceState(null, '', '/cases/INC-001?tab=attack-chain&window=900years');
       swrState.attackChainData = null;
 
-      render(<CaseWorkspace caseId="INC-001" />);
+      renderWorkspace();
       expect(readActiveWindow()).toBe('24h');
     });
   });

@@ -16,7 +16,7 @@
 
 import React, { Component, Suspense, type ErrorInfo, type ReactNode, useState, useEffect, useRef, useCallback } from 'react';
 import useSWR from 'swr';
-import { metricsApi, type DashboardMetrics } from '@/lib/api';
+import { connectorsApi, metricsApi, type DashboardMetrics } from '@/lib/api';
 import { useTimeWindow } from '@/components/layout/TimeWindowProvider';
 import { TIME_WINDOW_LONG_LABEL, TIME_WINDOW_SHORT_LABEL } from '@/lib/timeWindow';
 import { clsx } from 'clsx';
@@ -32,6 +32,7 @@ import { PipelineHealth } from './PipelineHealth';
 import { demoFallback } from '@/lib/demoFallback';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { ErrorState } from '@/components/ui/ErrorState';
+import { NumberTicker, Sparkline, TrendStrip } from '@/components/viz';
 
 const RechartsArea = dynamic(
   () => import('recharts').then((m) => {
@@ -181,6 +182,24 @@ interface MetricCardProps {
   sub?: string;
   color?: 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple' | 'gray';
   trend?: { value: number; label: string };
+  /**
+   * When set the whole card becomes a link. Every count on this dashboard is
+   * an aggregate of rows the analyst can open; a number that cannot be
+   * clicked to its own result set makes the analyst re-derive the query by
+   * hand — and the tiles and the queue then measure different things.
+   */
+  href?: string;
+  /**
+   * Bento hero treatment (UI program Phase 1): larger numeral, Command-glow
+   * beam sweep across the top edge, glow border. Exactly one tile per grid.
+   */
+  hero?: boolean;
+  /**
+   * Real series for the tile's area sparkline — only passed where the API
+   * actually returns one (the alerts trend). No series, no sparkline;
+   * nothing on this dashboard draws a shape the backend didn't measure.
+   */
+  sparkline?: number[];
 }
 
 const COLOR_MAP = {
@@ -193,14 +212,57 @@ const COLOR_MAP = {
   gray: 'text-gray-400',
 };
 
-function MetricCard({ label, value, sub, color = 'blue', trend }: MetricCardProps) {
-  return (
-    <div className="bg-gray-900/60 border border-gray-800/60 rounded-xl p-5">
+/**
+ * Command-glow hover accent per tile color. Static class strings on
+ * purpose — Tailwind only ships classes it can see at build time.
+ */
+const GLOW_MAP: Record<NonNullable<MetricCardProps['color']>, string> = {
+  red: 'hover:shadow-glow-critical-sm',
+  orange: 'hover:shadow-glow-high-sm',
+  yellow: 'hover:shadow-glow-medium-sm',
+  green: 'hover:shadow-glow-info-sm',
+  blue: 'hover:shadow-glow-brand-sm',
+  purple: 'hover:shadow-glow-brand-sm',
+  gray: '',
+};
+
+export function MetricCard({ label, value, sub, color = 'blue', trend, href, hero, sparkline }: MetricCardProps) {
+  const cardClass = clsx(
+    'relative overflow-hidden bg-gray-900/60 border border-gray-800/60 rounded-xl p-5',
+    'transition-shadow duration-200',
+    GLOW_MAP[color],
+    hero && 'border-blue-500/25 shadow-glow-brand-sm flex flex-col justify-between',
+  );
+  const numeric = typeof value === 'number' && Number.isFinite(value);
+  const inner = (
+    <>
+      {/* Hero beam sweep — decorative sliver crossing the top edge. CSS
+          keyframe (reduced-motion kills it); aria-hidden because it carries
+          no information the numeral doesn't. */}
+      {hero && (
+        <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-px overflow-visible">
+          <span className="animate-beam-sweep absolute top-0 h-px w-1/4 bg-gradient-to-r from-transparent via-blue-400/80 to-transparent" />
+        </span>
+      )}
       <div>
         <p className="text-xs text-gray-500 font-medium uppercase tracking-wider mb-2">{label}</p>
-        <p className={clsx('text-3xl font-bold', COLOR_MAP[color])}>{value}</p>
+        <p className={clsx('font-bold', COLOR_MAP[color], hero ? 'text-5xl' : 'text-3xl')}>
+          {numeric ? <NumberTicker value={value} /> : value}
+        </p>
         {sub && <p className="text-xs text-gray-500 mt-1">{sub}</p>}
       </div>
+      {sparkline && sparkline.length >= 2 && (
+        <div className={clsx('mt-3', COLOR_MAP[color])}>
+          <Sparkline
+            points={sparkline}
+            fill
+            width={hero ? 320 : 120}
+            height={hero ? 56 : 28}
+            className="w-full"
+            ariaLabel={`${label} trend over the selected window`}
+          />
+        </div>
+      )}
       {trend && (
         <div className={clsx(
           'flex items-center gap-1 mt-3 text-xs',
@@ -210,8 +272,16 @@ function MetricCard({ label, value, sub, color = 'blue', trend }: MetricCardProp
           <span className="text-gray-600">{trend.label}</span>
         </div>
       )}
-    </div>
+    </>
   );
+  if (href) {
+    return (
+      <Link href={href} className={clsx(cardClass, 'block hover:border-gray-500/70 transition-colors')}>
+        {inner}
+      </Link>
+    );
+  }
+  return <div className={cardClass}>{inner}</div>;
 }
 
 // ─── Honest data-absent panel ─────────────────────────────────────────────────
@@ -357,7 +427,8 @@ interface DraggableWidgetProps {
   dragState: DragState;
   onDragStart: (id: WidgetId) => void;
   onDragOver: (id: WidgetId) => void;
-  onDrop: () => void;
+  onDrop: (id: WidgetId) => void;
+  onDragEnd: () => void;
   children: ReactNode;
 }
 
@@ -366,17 +437,25 @@ interface DraggableWidgetProps {
  * The ⠿ handle (aria-label "Drag to reorder") is the only interactive target;
  * clicking anywhere else in the widget works normally.
  */
-function DraggableWidget({ id, dragState, onDragStart, onDragOver, onDrop, children }: DraggableWidgetProps) {
+function DraggableWidget({ id, dragState, onDragStart, onDragOver, onDrop, onDragEnd, children }: DraggableWidgetProps) {
+  const widgetRef = useRef<HTMLDivElement>(null);
   const isDragging = dragState.dragId === id;
   const isOver = dragState.overId === id && dragState.dragId !== id;
 
   return (
     <div
-      draggable
-      onDragStart={() => onDragStart(id)}
-      onDragOver={(e) => { e.preventDefault(); onDragOver(id); }}
-      onDrop={(e) => { e.preventDefault(); onDrop(); }}
-      onDragEnd={onDrop}
+      ref={widgetRef}
+      onDragOver={(e) => {
+        if (!dragState.dragId) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        onDragOver(id);
+      }}
+      onDrop={(e) => {
+        if (!dragState.dragId) return;
+        e.preventDefault();
+        onDrop(id);
+      }}
       className={clsx(
         'relative group transition-opacity',
         isDragging && 'opacity-40',
@@ -386,6 +465,8 @@ function DraggableWidget({ id, dragState, onDragStart, onDragOver, onDrop, child
     >
       {/* Drag handle — visible on hover */}
       <button
+        type="button"
+        draggable
         aria-label="Drag to reorder"
         title="Drag to reorder"
         className={clsx(
@@ -394,13 +475,16 @@ function DraggableWidget({ id, dragState, onDragStart, onDragOver, onDrop, child
           'opacity-0 group-hover:opacity-100 transition-opacity',
           'select-none text-base leading-none',
         )}
-        // Pointer-down on the handle initiates the native drag
-        onPointerDown={(e) => {
-          // We rely on the parent div's draggable; just prevent focus loss
-          e.currentTarget.closest('[draggable]')?.dispatchEvent(
-            new DragEvent('dragstart', { bubbles: true })
-          );
+        onDragStart={(e) => {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('application/x-aisoc-dashboard-widget', id);
+          if (widgetRef.current) {
+            const bounds = widgetRef.current.getBoundingClientRect();
+            e.dataTransfer.setDragImage(widgetRef.current, e.clientX - bounds.left, e.clientY - bounds.top);
+          }
+          onDragStart(id);
         }}
+        onDragEnd={onDragEnd}
         tabIndex={-1}
       >
         ⠿
@@ -432,26 +516,30 @@ function useDashboardLayout() {
     }
   }, []);
 
-  const handleDrop = useCallback(() => {
-    const { dragId, overId } = dragState.current;
+  const handleDragEnd = useCallback(() => {
     dragState.current = { dragId: null, overId: null };
     forceRender((n) => n + 1);
+  }, []);
 
-    if (!dragId || !overId || dragId === overId) return;
+  const handleDrop = useCallback((targetId: WidgetId) => {
+    const { dragId } = dragState.current;
+    handleDragEnd();
+
+    if (!dragId || dragId === targetId) return;
 
     setOrder((prev) => {
       const next = [...prev];
       const from = next.indexOf(dragId);
-      const to = next.indexOf(overId);
+      const to = next.indexOf(targetId);
       if (from === -1 || to === -1) return prev;
       next.splice(from, 1);
       next.splice(to, 0, dragId);
       try { localStorage.setItem(WIDGET_ORDER_KEY, JSON.stringify(next)); } catch {}
       return next;
     });
-  }, []);
+  }, [handleDragEnd]);
 
-  return { order, dragState: dragState.current, handleDragStart, handleDragOver, handleDrop };
+  return { order, dragState: dragState.current, handleDragStart, handleDragOver, handleDrop, handleDragEnd };
 }
 
 /**
@@ -529,6 +617,18 @@ export function DashboardView() {
     void mutateMetrics();
   }, [mutateMetrics]);
 
+  // The connector inventory, from the same endpoint the /connectors page
+  // lists. The "Total Connectors" tile used to be countConnectedSources —
+  // sources that produced an alert inside the metrics window — so it read
+  // one number next to a connectors page showing another, and both were
+  // correct for different questions. Configured inventory is what a tile
+  // labelled "Total Connectors" promises.
+  const { data: connectorInventory } = useSWR(
+    'dashboard-connector-inventory',
+    () => connectorsApi.list(),
+    { refreshInterval: 120000, revalidateOnFocus: false },
+  );
+
   const metricsErrorMessage =
     metricsError instanceof Error
       ? metricsError.message
@@ -595,7 +695,7 @@ export function DashboardView() {
     : [];
 
   // WS-F3: drag-and-drop widget reordering
-  const { order, dragState, handleDragStart, handleDragOver, handleDrop } = useDashboardLayout();
+  const { order, dragState, handleDragStart, handleDragOver, handleDrop, handleDragEnd } = useDashboardLayout();
 
   /** Map each widget ID to its rendered section. */
   const widgetContent: Record<WidgetId, ReactNode> = {
@@ -628,28 +728,40 @@ export function DashboardView() {
           </div>
         </div>
         {metrics ? (
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 xl:grid-cols-6">
+            {/* Bento layout (UI program Phase 1): the hero tile holds the
+                queue-defining number at 2×2 with the real alert-volume
+                sparkline (the same series the volume chart plots); the four
+                summary tiles rail alongside; the severity strip closes the
+                grid at full remaining width. */}
             {/* No `trend` props here. The three that used to sit on these cards
                 were literals (+12% / -3% / -8%), not deltas the API returns —
                 /metrics/dashboard has no period-over-period comparison. The
                 funnel strip above does publish real deltas. */}
-            <MetricCard
-              label="Active Alerts"
-              value={metrics.alerts.active ?? metrics.alerts.total}
-              sub={`${metrics.alerts.total} in last ${periodLabel}`}
-              color="blue"
-            />
+            <div className="col-span-2 row-span-2">
+              <MetricCard
+                label="Active Alerts"
+                value={metrics.alerts.active ?? metrics.alerts.total}
+                sub={`${metrics.alerts.total} in last ${periodLabel}`}
+                color="blue"
+                href="/alerts?unresolved_only=true"
+                hero
+                sparkline={trendData.map((d) => d.count)}
+              />
+            </div>
             <MetricCard
               label="Critical Active"
               value={metrics.alerts.criticalActive ?? metrics.alerts.critical}
               sub={`${metrics.alerts.resolved ?? 0} resolved`}
               color={metrics.alerts.criticalActive ? 'red' : 'gray'}
+              href="/alerts?unresolved_only=true&severity=critical"
             />
             <MetricCard
               label="Open Cases"
               value={metrics.cases.open}
               sub={`${metrics.cases.inProgress} in progress · ${metrics.cases.openedThisWeek ?? 0} opened / ${metrics.cases.closedThisWeek ?? 0} closed (7d)`}
               color="orange"
+              href="/cases"
             />
             {/* `mttr` is hours and this rendered it with an `m` suffix, so a
                 1.5-hour MTTR would have read "1.5m". It only ever showed
@@ -671,8 +783,8 @@ export function DashboardView() {
               color="green"
             />
             <MetricCard
-              label="Connected Sources"
-              value={activeSourceCount}
+              label="Total Connectors"
+              value={connectorInventory?.total ?? demoFallback(sources.length) ?? '—'}
               // The caption used to be the literal "EDR, SIEM, Cloud, IAM,
               // SaaS" beside a live count, so the card read "5 — EDR, SIEM,
               // Cloud, IAM, SaaS" on a tenant whose five sources were
@@ -682,7 +794,27 @@ export function DashboardView() {
               // it counted.
               sub={describeConnectedSources(sources)}
               color="purple"
+              href="/connectors"
             />
+            {/* Severity trend strip — the same aggregate the pie below
+                plots, in scannable one-line form. Real counts only; an
+                all-zero window says so in words (TrendStrip's contract). */}
+            <div className="col-span-2 sm:col-span-4 rounded-xl border border-gray-800/60 bg-gray-900/60 p-4">
+              <p className="mb-2 text-xs font-medium uppercase tracking-wider text-gray-500">
+                Severity distribution ({periodLabel})
+              </p>
+              <TrendStrip
+                ariaLabel="Alert severity distribution"
+                emptyMessage={`No alerts in the last ${periodLabel}`}
+                segments={[
+                  { key: 'critical', label: 'Critical', value: metrics.alerts.critical, colorClass: 'bg-severity-critical' },
+                  { key: 'high', label: 'High', value: metrics.alerts.high, colorClass: 'bg-severity-high' },
+                  { key: 'medium', label: 'Medium', value: metrics.alerts.medium, colorClass: 'bg-severity-medium' },
+                  { key: 'low', label: 'Low', value: metrics.alerts.low, colorClass: 'bg-severity-low' },
+                  { key: 'info', label: 'Info', value: metrics.alerts.info ?? 0, colorClass: 'bg-gray-500' },
+                ]}
+              />
+            </div>
           </div>
         ) : (
           <PanelUnavailable
@@ -857,6 +989,7 @@ export function DashboardView() {
             onDragStart={handleDragStart}
             onDragOver={handleDragOver}
             onDrop={handleDrop}
+            onDragEnd={handleDragEnd}
           >
             {widgetContent[id]}
           </DraggableWidget>

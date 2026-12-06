@@ -15,10 +15,10 @@ import (
 // Sources are split into three tiers:
 //
 //   - open-source: VirusTotal community, AbuseIPDB, GreyNoise community
-//   - free / freemium: Shodan, IPinfo, URLscan (placeholders unless keys present)
+//   - free / freemium: Shodan, IPinfo, VPNDetection, URLscan (placeholders unless keys present)
 //   - commercial: Cyble Vision, Recorded Future, Mandiant, Anomali, IBM X-Force,
-//     Flashpoint, Intel 471, DomainTools Iris, RiskIQ / Defender XATP,
-//     Crowdstrike Falcon Intelligence
+//     Flashpoint, Intel 471, DomainTools Iris, Crowdstrike Falcon
+//     Intelligence
 //
 // Every client gracefully no-ops (returns nil, nil) when not configured, so
 // the orchestrator can fan out without branching on capability checks.
@@ -26,9 +26,14 @@ type Enricher struct {
 	cache *cache.Client
 
 	// Open-source / freemium clients
-	vtClient    *VirusTotalClient
-	abuseClient *AbuseIPDBClient
-	gnClient    *GreyNoiseClient
+	vtClient      *VirusTotalClient
+	abuseClient   *AbuseIPDBClient
+	gnClient      *GreyNoiseClient
+	shodanClient  *ShodanClient
+	ipinfoClient  *IPInfoClient
+	ip2locClient  *IP2LocationClient
+	vpndClient    *VPNDetectionClient
+	urlscanClient *URLScanClient
 
 	// Commercial clients
 	cybleClient       *CybleClient
@@ -39,8 +44,10 @@ type Enricher struct {
 	flashpointClient  *FlashpointClient
 	intel471Client    *Intel471Client
 	domainToolsClient *DomainToolsClient
-	riskIQClient      *RiskIQClient
 	csIntelClient     *CrowdstrikeIntelClient
+
+	// Internal: the platform's own threat-intel feed store (services/threatintel)
+	tiClient *ThreatIntelClient
 }
 
 // Config holds Enricher dependency configuration.
@@ -48,9 +55,14 @@ type Config struct {
 	Cache *cache.Client
 
 	// Open-source / freemium
-	VirusTotalAPIKey string
-	AbuseIPDBAPIKey  string
-	GreyNoiseAPIKey  string
+	VirusTotalAPIKey   string
+	AbuseIPDBAPIKey    string
+	GreyNoiseAPIKey    string
+	ShodanAPIKey       string
+	IPInfoAPIKey       string
+	IP2LocationAPIKey  string
+	VPNDetectionAPIKey string
+	URLScanAPIKey      string
 
 	// Commercial
 	CybleAPIKey            string
@@ -68,19 +80,28 @@ type Config struct {
 	Intel471APIKey         string
 	DomainToolsUsername    string
 	DomainToolsAPIKey      string
-	RiskIQUsername         string
-	RiskIQAPIKey           string
 	CrowdstrikeIntelID     string
 	CrowdstrikeIntelSecret string
+
+	// Platform threat-intel feed lookup (services/threatintel): the per-IOC
+	// bridge to the OTX / MISP / TAXII / KEV feeds. Needs the in-cluster URL
+	// and a service token to authenticate.
+	ThreatIntelURL string
+	ServiceToken   string
 }
 
 // New creates a new Enricher with all configured data sources.
 func New(cfg Config) *Enricher {
 	return &Enricher{
-		cache:       cfg.Cache,
-		vtClient:    NewVirusTotalClient(cfg.VirusTotalAPIKey),
-		abuseClient: NewAbuseIPDBClient(cfg.AbuseIPDBAPIKey),
-		gnClient:    NewGreyNoiseClient(cfg.GreyNoiseAPIKey),
+		cache:         cfg.Cache,
+		vtClient:      NewVirusTotalClient(cfg.VirusTotalAPIKey),
+		abuseClient:   NewAbuseIPDBClient(cfg.AbuseIPDBAPIKey),
+		gnClient:      NewGreyNoiseClient(cfg.GreyNoiseAPIKey),
+		shodanClient:  NewShodanClient(cfg.ShodanAPIKey),
+		ipinfoClient:  NewIPInfoClient(cfg.IPInfoAPIKey),
+		ip2locClient:  NewIP2LocationClient(cfg.IP2LocationAPIKey),
+		vpndClient:    NewVPNDetectionClient(cfg.VPNDetectionAPIKey),
+		urlscanClient: NewURLScanClient(cfg.URLScanAPIKey),
 
 		cybleClient: NewCybleClient(CybleConfig{
 			APIKey:  cfg.CybleAPIKey,
@@ -97,8 +118,8 @@ func New(cfg Config) *Enricher {
 		flashpointClient:  NewFlashpointClient(cfg.FlashpointAPIKey),
 		intel471Client:    NewIntel471Client(cfg.Intel471Username, cfg.Intel471APIKey),
 		domainToolsClient: NewDomainToolsClient(cfg.DomainToolsUsername, cfg.DomainToolsAPIKey),
-		riskIQClient:      NewRiskIQClient(cfg.RiskIQUsername, cfg.RiskIQAPIKey),
 		csIntelClient:     NewCrowdstrikeIntelClient(cfg.CrowdstrikeIntelID, cfg.CrowdstrikeIntelSecret),
+		tiClient:          NewThreatIntelClient(cfg.ThreatIntelURL, cfg.ServiceToken),
 	}
 }
 
@@ -110,6 +131,10 @@ func (e *Enricher) Enrich(ctx context.Context, req EnrichRequest) (*EnrichmentRe
 	// for the other. A shared key would serve tenant A's verdict from a
 	// provider tenant B switched off straight to tenant B.
 	cacheKey := cache.MakeTenantKey(req.TenantID, string(req.IOCType), req.Value)
+
+	// Carry the tenant through the fan-out so the threatintel feed lookup can
+	// declare it on its service call (it rejects a tenant-less service token).
+	ctx = WithTenant(ctx, req.TenantID)
 
 	if !req.Force && e.cache != nil {
 		var cached EnrichmentResult
@@ -202,6 +227,10 @@ func (e *Enricher) enrichIP(ctx context.Context, ip string) (*EnrichmentResult, 
 		{"virustotal", func() (*EnrichmentResult, error) { return e.vtClient.EnrichIP(ctx, ip) }},
 		{"abuseipdb", func() (*EnrichmentResult, error) { return e.abuseClient.EnrichIP(ctx, ip) }},
 		{"greynoise", func() (*EnrichmentResult, error) { return e.gnClient.EnrichIP(ctx, ip) }},
+		{"shodan", func() (*EnrichmentResult, error) { return e.shodanClient.EnrichIP(ctx, ip) }},
+		{"ipinfo", func() (*EnrichmentResult, error) { return e.ipinfoClient.EnrichIP(ctx, ip) }},
+		{"ip2location", func() (*EnrichmentResult, error) { return e.ip2locClient.EnrichIP(ctx, ip) }},
+		{"vpndetection", func() (*EnrichmentResult, error) { return e.vpndClient.EnrichIP(ctx, ip) }},
 		{"cyble", func() (*EnrichmentResult, error) { return e.cybleClient.EnrichIP(ctx, ip) }},
 		{"recorded-future", func() (*EnrichmentResult, error) { return e.rfClient.EnrichIP(ctx, ip) }},
 		{"mandiant", func() (*EnrichmentResult, error) { return e.mandiantClient.EnrichIP(ctx, ip) }},
@@ -209,8 +238,8 @@ func (e *Enricher) enrichIP(ctx context.Context, ip string) (*EnrichmentResult, 
 		{"xforce", func() (*EnrichmentResult, error) { return e.xforceClient.EnrichIP(ctx, ip) }},
 		{"flashpoint", func() (*EnrichmentResult, error) { return e.flashpointClient.EnrichIP(ctx, ip) }},
 		{"intel471", func() (*EnrichmentResult, error) { return e.intel471Client.EnrichIP(ctx, ip) }},
-		{"riskiq", func() (*EnrichmentResult, error) { return e.riskIQClient.EnrichIP(ctx, ip) }},
 		{"crowdstrike-intel", func() (*EnrichmentResult, error) { return e.csIntelClient.EnrichIP(ctx, ip) }},
+		{"threatintel", func() (*EnrichmentResult, error) { return e.tiClient.EnrichIP(ctx, ip) }},
 	}
 	return mergeResults(IOCTypeIP, ip, runFanOut(ctx, ip, tasks)), nil
 }
@@ -218,6 +247,7 @@ func (e *Enricher) enrichIP(ctx context.Context, ip string) (*EnrichmentResult, 
 func (e *Enricher) enrichDomain(ctx context.Context, domain string) (*EnrichmentResult, error) {
 	tasks := []fanOutTask{
 		{"virustotal", func() (*EnrichmentResult, error) { return e.vtClient.EnrichDomain(ctx, domain) }},
+		{"urlscan", func() (*EnrichmentResult, error) { return e.urlscanClient.EnrichDomain(ctx, domain) }},
 		{"cyble", func() (*EnrichmentResult, error) { return e.cybleClient.EnrichDomain(ctx, domain) }},
 		{"recorded-future", func() (*EnrichmentResult, error) { return e.rfClient.EnrichDomain(ctx, domain) }},
 		{"mandiant", func() (*EnrichmentResult, error) { return e.mandiantClient.EnrichDomain(ctx, domain) }},
@@ -226,8 +256,8 @@ func (e *Enricher) enrichDomain(ctx context.Context, domain string) (*Enrichment
 		{"flashpoint", func() (*EnrichmentResult, error) { return e.flashpointClient.EnrichDomain(ctx, domain) }},
 		{"intel471", func() (*EnrichmentResult, error) { return e.intel471Client.EnrichDomain(ctx, domain) }},
 		{"domaintools", func() (*EnrichmentResult, error) { return e.domainToolsClient.EnrichDomain(ctx, domain) }},
-		{"riskiq", func() (*EnrichmentResult, error) { return e.riskIQClient.EnrichDomain(ctx, domain) }},
 		{"crowdstrike-intel", func() (*EnrichmentResult, error) { return e.csIntelClient.EnrichDomain(ctx, domain) }},
+		{"threatintel", func() (*EnrichmentResult, error) { return e.tiClient.EnrichDomain(ctx, domain) }},
 	}
 	return mergeResults(IOCTypeDomain, domain, runFanOut(ctx, domain, tasks)), nil
 }
@@ -241,6 +271,7 @@ func (e *Enricher) enrichHash(ctx context.Context, hash string) (*EnrichmentResu
 		{"flashpoint", func() (*EnrichmentResult, error) { return e.flashpointClient.EnrichHash(ctx, hash) }},
 		{"intel471", func() (*EnrichmentResult, error) { return e.intel471Client.EnrichHash(ctx, hash) }},
 		{"crowdstrike-intel", func() (*EnrichmentResult, error) { return e.csIntelClient.EnrichHash(ctx, hash) }},
+		{"threatintel", func() (*EnrichmentResult, error) { return e.tiClient.EnrichHash(ctx, hash) }},
 	}
 	return mergeResults(IOCTypeHash, hash, runFanOut(ctx, hash, tasks)), nil
 }
@@ -248,9 +279,11 @@ func (e *Enricher) enrichHash(ctx context.Context, hash string) (*EnrichmentResu
 func (e *Enricher) enrichURL(ctx context.Context, rawURL string) (*EnrichmentResult, error) {
 	tasks := []fanOutTask{
 		{"virustotal", func() (*EnrichmentResult, error) { return e.vtClient.EnrichURL(ctx, rawURL) }},
+		{"urlscan", func() (*EnrichmentResult, error) { return e.urlscanClient.EnrichURL(ctx, rawURL) }},
 		{"cyble", func() (*EnrichmentResult, error) { return e.cybleClient.EnrichURL(ctx, rawURL) }},
 		{"recorded-future", func() (*EnrichmentResult, error) { return e.rfClient.EnrichURL(ctx, rawURL) }},
 		{"mandiant", func() (*EnrichmentResult, error) { return e.mandiantClient.EnrichURL(ctx, rawURL) }},
+		{"threatintel", func() (*EnrichmentResult, error) { return e.tiClient.EnrichURL(ctx, rawURL) }},
 	}
 	return mergeResults(IOCTypeURL, rawURL, runFanOut(ctx, rawURL, tasks)), nil
 }

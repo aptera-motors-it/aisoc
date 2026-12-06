@@ -28,7 +28,7 @@ jobs:
         working-directory: apps/web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
         with:
           node-version: '22'
@@ -56,7 +56,7 @@ jobs:
         working-directory: apps/web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
         with:
           node-version: '22'
@@ -91,7 +91,7 @@ jobs:
         working-directory: apps/web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
         with:
           node-version: '22'
@@ -119,7 +119,7 @@ jobs:
         working-directory: apps/web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
         with:
           node-version: '22'
@@ -146,7 +146,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
         with:
           node-version: '22'
@@ -182,7 +182,7 @@ jobs:
             dir: packages/sdk-ts
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
         with:
           node-version: '22'
@@ -365,6 +365,29 @@ jobs:
         run: python scripts/check_connector_paging.py --self-test
       - name: Verify every connector reads its poll window to the end
         run: python scripts/check_connector_paging.py
+      # The intel crawler fetches hosts nobody approved, so the documents it
+      # reads are written by the people it is reading about. The published
+      # injection-guard figure is 7.1% on held-out payloads, and scraped
+      # content is held-out data by construction -- so the defence is
+      # structural: code extracts, and a model only ever sees fields code
+      # produced. This gate is what makes that a property rather than an
+      # intention.
+      - name: Crawl extraction is deterministic — self-test
+        run: python scripts/check_crawl_extraction_is_deterministic.py --self-test
+      - name: Verify no crawl module can hand a fetched page to a model
+        run: python scripts/check_crawl_extraction_is_deterministic.py
+      # The sibling defect to the one above, and it has now shipped three
+      # times: a connector polls a URL the vendor does not serve, and the
+      # 404 is handled in the same branch as a 403, so "our path is wrong"
+      # is reported as "the customer has not bought this" and nobody
+      # debugs it. Cloudflare WAF (#1686), the decommissioned CrowdStrike
+      # Detects API, and GitLab vulnerability findings (#1754) each ran
+      # that way for their whole life. A pairing is allowed only when the
+      # vendor publishes 404 in that endpoint's own response list.
+      - name: 404 is not 403 — self-test
+        run: python scripts/check_connector_404_conflation.py --self-test
+      - name: Verify no connector files a 404 as a permissions problem
+        run: python scripts/check_connector_404_conflation.py
       # Two permission models shipped side by side: 275 route dependencies
       # read the hardcoded ROLE_PERMISSIONS map while 27 read the
       # user_roles / role_permissions tables the console's RBAC screen
@@ -541,6 +564,12 @@ jobs:
       # `python scripts/sync_vendored_alert_status.py` locally to fix.
       - name: Verify vendored alert-status vocabulary is in sync
         run: python scripts/sync_vendored_alert_status.py --check
+      # The guarded telemetry module ueba/honeytokens/purple-team share
+      # (issue #1848): three copies that can drift silently are worse than
+      # one copy plus a gate. Re-run
+      # `python scripts/sync_vendored_telemetry.py` locally to fix.
+      - name: Verify vendored telemetry guard is in sync
+        run: python scripts/sync_vendored_telemetry.py --check
       # The fifth vendored mirror, and the only one that had no gate. The
       # redactor strips internal IPs, emails, paths and secret-shaped strings
       # before untrusted text reaches a prompt; a copy that silently drifts
@@ -2249,7 +2278,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
         with:
           node-version: '22'
@@ -2289,6 +2318,18 @@ jobs:
   realtime:
     name: Realtime — Build, type-check, lint & test
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      REALTIME_TEST_REDIS_URL: redis://127.0.0.1:6379/0
     defaults:
       run:
         working-directory: services/realtime
@@ -2336,7 +2377,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
       - name: gofmt -l (whole tree)
@@ -2371,7 +2412,7 @@ jobs:
         service: [enrichment, ingest, demo-producer]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
           # `demo-producer` is standard-library only and has no go.sum, so the
@@ -2423,7 +2464,7 @@ jobs:
         module: [plugin-sdk-go, sdk-go]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
       - name: Build
@@ -2671,3 +2712,67 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Validate compose file
         run: docker compose config --quiet
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+      - name: Gateway native authentication through real HTTP (no network egress)
+        run: |
+          python3 -m pip install --quiet pytest pyyaml
+          docker compose pull litellm
+          AISOC_TEST_LITELLM=1 python3 -m pytest tests/test_litellm_startup.py tests/test_litellm_auth_http.py tests/test_litellm_reload.py -q
+
+      - name: Gateway regression negative controls
+        run: |
+          fixture_backup=$(mktemp -d)
+          cp infra/litellm/config.yaml "$fixture_backup/config.yaml"
+          cp infra/litellm/start.py "$fixture_backup/start.py"
+          cp Makefile "$fixture_backup/Makefile"
+          trap 'cp "$fixture_backup/config.yaml" infra/litellm/config.yaml; cp "$fixture_backup/start.py" infra/litellm/start.py; cp "$fixture_backup/Makefile" Makefile; rm -rf "$fixture_backup"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml
+          path = Path("infra/litellm/config.yaml")
+          config = yaml.safe_load(path.read_text())
+          for alias in config["model_list"]:
+              alias["litellm_params"]["api_key"] = "os.environ/OPENAI_API_KEY"
+          path.write_text(yaml.safe_dump(config))
+          PY
+          if AISOC_TEST_LITELLM=1 python3 -m pytest tests/test_litellm_auth_http.py::GatewayHTTPTests::test_bedrock_bearer_with_empty_openai_key -q > "$fixture_backup/auth.log" 2>&1; then
+            cat "$fixture_backup/auth.log"
+            echo "FAIL: explicit empty generic key did not reproduce the credential failure"
+            exit 1
+          fi
+          cat "$fixture_backup/auth.log"
+          grep -E 'NoCredentialsError|Unable to locate credentials' "$fixture_backup/auth.log"
+          cp "$fixture_backup/config.yaml" infra/litellm/config.yaml
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("infra/litellm/start.py")
+          text = path.read_text()
+          before = 'os.environ[name] = ""'
+          assert text.count(before) == 1
+          path.write_text(text.replace(before, "del os.environ[name]"))
+          PY
+          if AISOC_TEST_LITELLM=1 python3 -m pytest tests/test_litellm_auth_http.py::GatewayHTTPTests::test_openai_compatible_endpoint_with_empty_key -q > "$fixture_backup/keyless.log" 2>&1; then
+            cat "$fixture_backup/keyless.log"
+            echo "FAIL: unsetting an empty provider key did not break keyless compatibility"
+            exit 1
+          fi
+          cat "$fixture_backup/keyless.log"
+          grep -F 'The api_key client option must be set' "$fixture_backup/keyless.log"
+          cp "$fixture_backup/start.py" infra/litellm/start.py
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("Makefile")
+          text = path.read_text()
+          before = "--no-deps --force-recreate litellm"
+          assert text.count(before) == 1
+          path.write_text(text.replace(before, "--no-deps litellm"))
+          PY
+          if AISOC_TEST_LITELLM=1 python3 -m pytest tests/test_litellm_reload.py -q > "$fixture_backup/reload.log" 2>&1; then
+            cat "$fixture_backup/reload.log"
+            echo "FAIL: removing recreation did not reproduce stale startup configuration"
+            exit 1
+          fi
+          cat "$fixture_backup/reload.log"
+          grep -F 'llm-reload kept the old startup model' "$fixture_backup/reload.log"

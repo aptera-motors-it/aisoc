@@ -121,7 +121,7 @@ RUNTIMES: dict[str, str] = {
 # rather than inferred from a majority vote: with a vote, flipping enough
 # workflows moves the "correct" answer and the gate ratifies the drift it
 # exists to catch.
-PNPM_ACTION_VERSION = "v6.0.9"
+PNPM_ACTION_VERSION = "v6.1.1"
 
 # Workflows deliberately not on the repo-wide pnpm action version.
 PNPM_ACTION_EXEMPT: dict[str, str] = {
@@ -251,12 +251,15 @@ CROSS_ROOT_OVERRIDE_EXEMPT: dict[tuple[str, str], tuple[tuple[str, ...], str]] =
         "reaches a shipped image",
     ),
     ("ws", "apps/mobile"): (
-        ("6.2.6", "7.5.13"),
-        "React Native's development server pins its own websocket majors: 6.2.6 "
-        "through @react-native/dev-middleware and react-native itself, 7.5.13 "
-        "through metro and react-devtools-core. Both are the terminal patched "
-        "releases of those lines and OSV version queries for ws 6.2.6 and "
-        "7.5.13 on 2026-09-24 return no advisories. Forcing 8.x here would "
+        ("6.2.7", "7.5.14", "8.23.1"),
+        "React Native's development server pins its own websocket majors: 6.x "
+        "through @react-native/dev-middleware and react-native itself, 7.x "
+        "through metro and react-devtools-core. GHSA-37g9-w4hg-h9qr "
+        "(2026-12-01) moved the patched floors of all three lines, so "
+        "apps/mobile now carries its own per-major overrides and resolves "
+        "6.2.7, 7.5.14 and 8.23.1 — each the patched release of its line, and "
+        "OSV version queries for all three on 2026-12-01 return no "
+        "advisories. Forcing 8.x onto the 6/7 consumers would "
         "override the transport the Metro dev server speaks, which is a bundler "
         "change made to satisfy a range written for the web workspace — and "
         "none of these three reach the shipped app bundle",
@@ -2156,7 +2159,12 @@ def _fixture(root: Path) -> None:
     (root / ".github" / "workflows" / "ci.yml").write_text(
         "name: CI\njobs:\n"
         "  node:\n    steps:\n"
-        "      - uses: pnpm/action-setup@aaa # v6.0.9\n"
+        # References the declared constant so a fleet-version move can never
+        # leave this fixture behind — bumping PNPM_ACTION_VERSION with a
+        # hardcoded string here failed the clean-fixture pass in both
+        # directions ("uses X while the repository declares Y" plus
+        # "declared version is stale").
+        f"      - uses: pnpm/action-setup@aaa # {PNPM_ACTION_VERSION}\n"
         "      - uses: actions/setup-node@bbb # v6\n"
         "        with:\n          node-version: '22'\n"
         "      - run: pnpm install --frozen-lockfile\n"

@@ -27,13 +27,13 @@ coverage page all do now, and it is why they agree.
 
 :::
 
-The library holds **7,407 ATT&CK-mapped rules on disk, of which 2,966 are
+The library holds **7,408 ATT&CK-mapped rules on disk, of which 3,026 are
 executable** — the count the detection engine actually loads. Those two numbers
 travel together everywhere, because a library figure presented on its own reads
 as coverage and is not.
 
 The executable set is 833 native rules, authored as Python specs and backed by
-1,756 positive/negative fixtures, plus 1,770 imported Sigma rules translated
+1,756 positive/negative fixtures, plus 1,830 imported Sigma rules translated
 into the matcher's own language by
 [`scripts/compile_sigma_ruleset.py`](https://github.com/beenuar/AiSOC/blob/main/scripts/compile_sigma_ruleset.py).
 [`docs/detections/truth-table.md`](https://github.com/beenuar/AiSOC/blob/main/docs/detections/truth-table.md)
@@ -78,9 +78,9 @@ prose and is not machine-checked, and there is no per-rule false-positive-rate
 gate. Treat the figure as "these rules can fire", never as "these rules are
 correct".
 
-## Why 1,362 imported rules were refused
+## Why 1,302 imported rules were refused
 
-3,132 Sigma rules were considered, 1,770 ship, and 1,362 were refused with a
+3,132 Sigma rules were considered, 1,830 ship, and 1,302 were refused with a
 recorded reason. The refusals are as informative as the acceptances, because a
 translation that is merely close changes what a rule means, and a rule that
 fires on the wrong events is worse than one that does not ship.
@@ -221,9 +221,9 @@ The summary line breaks the count down by tier and by whether the engine loads
 the rule, so a typical green CI run looks like:
 
 ```
-Validated 7407 rules — 7407 passed, 0 failed, 0 fixture warnings
-  Tiers: community=1, imported=6113, native=1293
-  Executable (loaded by the engine): 2966; not loaded: 4441
+Validated 7408 rules — 7408 passed, 0 failed, 0 fixture warnings
+  Tiers: community=2, imported=6113, native=1293
+  Executable (loaded by the engine): 2966; not loaded: 4442
 ```
 
 The executable figure is read out of the compiled ruleset, which is the same

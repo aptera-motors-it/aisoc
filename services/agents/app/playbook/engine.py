@@ -62,6 +62,25 @@ _API_URL = os.getenv("API_URL", "http://api:8000")
 _ENRICHMENT_URL = os.getenv("ENRICHMENT_SERVICE_URL", "http://enrichment:8082").rstrip("/")
 
 
+def _enrichment_service_headers(tenant_id: str) -> dict[str, str]:
+    """Headers for a service call to the enrichment service.
+
+    A local helper rather than an import of ``app.tools.enrichment``: the
+    playbook validator in CI imports the ``Playbook`` model from this module
+    with only this module's own dependency closure installed, and
+    ``app.tools.enrichment`` pulls in ``structlog``, which that job does not
+    carry. Mirrors the server's token resolution — per-service override
+    first, then the platform token (GHSA-qf6m-hgwv-65f9).
+    """
+    headers: dict[str, str] = {}
+    token = (os.getenv("AISOC_ENRICHMENT_SERVICE_TOKEN") or os.getenv("AISOC_SERVICE_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if tenant_id.strip():
+        headers["X-AiSOC-Tenant-ID"] = tenant_id.strip()
+    return headers
+
+
 # ---------------------------------------------------------------------------
 # Run status
 # ---------------------------------------------------------------------------
@@ -100,8 +119,8 @@ class StepResult(dict):  # thin dict subclass for JSON serialisation
 class PlaybookRun:
     """Mutable run state threaded through the engine."""
 
-    def __init__(self, playbook: Playbook, trigger_context: dict[str, Any]) -> None:
-        self.run_id: str = str(uuid.uuid4())
+    def __init__(self, playbook: Playbook, trigger_context: dict[str, Any], *, run_id: str | None = None) -> None:
+        self.run_id: str = run_id or str(uuid.uuid4())
         self.playbook_id: str = playbook.id
         self.playbook_name: str = playbook.name
         #: The top-level step list, so a `wait` can find the index it must
@@ -388,10 +407,14 @@ async def _handle_enrich(step: PlaybookStep, context: dict[str, Any], http: http
     ioc_type = step.params.get("ioc_type", "ip")
     if not ioc:
         return {"skipped": True, "reason": "no indicator in the step parameters or the run context"}
+    tenant_id = str(context.get("tenant_id") or "")
     try:
         r = await http.post(
             f"{_ENRICHMENT_URL}/enrich",
-            json={"value": ioc, "ioc_type": ioc_type},
+            json={"value": ioc, "ioc_type": ioc_type, "tenant_id": tenant_id},
+            # The enrichment service authenticates callers
+            # (GHSA-qf6m-hgwv-65f9): service token + the run's own tenant.
+            headers=_enrichment_service_headers(tenant_id),
             timeout=step.timeout_seconds,
         )
         r.raise_for_status()
@@ -1247,6 +1270,19 @@ async def resume_due_waits(*, now: Any = None, limit: int = 50) -> list[str]:
     return resumed
 
 
+async def resume_due_wait(*, run_id: str, tenant_id: str) -> PlaybookRun | None:
+    """Continue this run if it is waiting on a timer that has come due.
+
+    Only a due wait. A run resumes one past the step it paused on, so
+    resuming an approval or a verification here would run the gated step
+    with no decision; those keep waiting for the resumer that has one.
+    """
+    pause = await playbook_pause.find_due_wait(run_id=run_id, tenant_id=tenant_id)
+    if pause is None:
+        return None
+    return await _resume_pause(pause, resolution="resumed on a redelivery of its alert")
+
+
 async def _resume_pause(pause: Any, *, resolution: str, extra_context: dict[str, Any] | None = None) -> PlaybookRun | None:
     """Claim a pause and continue its run. Shared by every resumer.
 
@@ -2088,12 +2124,7 @@ class PlaybookEngine:
         resume_run_id: str | None = None,
         resume_results: list[dict[str, Any]] | None = None,
     ) -> PlaybookRun:
-        pr = PlaybookRun(playbook, trigger_context)
-        if resume_run_id:
-            # Keep the original run id, so a resumed run stays one run in
-            # the realtime stream and the ledger rather than appearing as
-            # a second, unrelated one that starts halfway through.
-            pr.run_id = resume_run_id
+        pr = PlaybookRun(playbook, trigger_context, run_id=resume_run_id)
         if resume_results:
             pr.step_results = list(resume_results)
         pr.started_at = datetime.now(UTC).isoformat()

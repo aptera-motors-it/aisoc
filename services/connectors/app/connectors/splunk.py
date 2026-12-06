@@ -19,6 +19,31 @@ from app.federated.translators import to_spl
 
 logger = structlog.get_logger()
 
+#: What an ``index=<value>`` token may look like before it is spliced into
+#: SPL: letters, digits, ``_``, ``*`` (wildcard), ``:`` (cluster-prefixed
+#: names), ``-``. Notably absent: whitespace, ``|``, quotes, brackets — the
+#: characters that would let the "index" carry further SPL stages.
+_INDEX_TOKEN_RE = re.compile(r"[A-Za-z0-9_*:\-]+")
+
+
+def _safe_index(value: str) -> str:
+    """An index token that is safe to interpolate into a search string.
+
+    The operator-supplied ``saved_search`` doubles as the index selector, and
+    both ad-hoc search paths splice the stripped token into SPL unquoted. The
+    operator already holds the Splunk token, so this is defence in depth
+    rather than a trust-boundary fix — but nothing downstream re-validates,
+    so hold the same line the AQL translator holds for identifiers: refuse
+    anything that is not a bare index token. On refusal, fall back to the
+    default index and say which value was rejected, rather than dispatching a
+    search the configuration never meant to write.
+    """
+    if _INDEX_TOKEN_RE.fullmatch(value):
+        return value
+    logger.warning("splunk.index_token.rejected", rejected=value, fallback="notable")
+    return "notable"
+
+
 # Page size for the results endpoint. ``head 100`` / ``count=100`` used to cap a
 # poll at 100 notables and silently drop the rest (#529); we now page through
 # every result. _MAX_PAGES bounds a single poll so a misconfigured saved search
@@ -56,6 +81,7 @@ class SplunkConnector(BaseConnector):
     connector_name = "Splunk SIEM"
     connector_category = "siem"
     supports_federated_search = True
+    supports_content_inventory = True
 
     @classmethod
     def schema(cls) -> ConnectorSchema:
@@ -138,6 +164,52 @@ class SplunkConnector(BaseConnector):
         # Checkpoint plumbing (#529) lives on BaseConnector (10b); the two
         # cursor fields declared above are all this connector contributes.
 
+    async def list_detection_content(self) -> list[dict[str, Any]]:
+        """Scheduled and correlation saved searches, from the documented
+        ``/services/saved/searches`` REST collection.
+
+        Read-only. Only the vendor's published entry fields are read;
+        the inventory keeps `search` (the SPL text) because the content
+        hash is computed over it — drift in the SPL is exactly what the
+        snapshot exists to see.
+        """
+        out: list[dict[str, Any]] = []
+        offset = 0
+        page = 100
+        async with httpx.AsyncClient(timeout=30.0, verify=self._ssl_verify) as client:
+            while True:
+                resp = await client.get(
+                    f"{self._base_url}/services/saved/searches",
+                    params={"output_mode": "json", "count": page, "offset": offset},
+                    headers={"Authorization": f"Bearer {self._token}"},
+                )
+                resp.raise_for_status()
+                entries = resp.json().get("entry") or []
+                for entry in entries:
+                    content = entry.get("content") or {}
+                    is_scheduled = bool(content.get("is_scheduled"))
+                    is_correlation = str(content.get("action.correlationsearch.enabled", "")).lower() in ("1", "true")
+                    if not is_scheduled and not is_correlation:
+                        continue
+                    out.append(
+                        {
+                            "vendor_rule_id": str(entry.get("id") or entry.get("name") or ""),
+                            "name": str(entry.get("name") or ""),
+                            "enabled": not bool(content.get("disabled")),
+                            "kind": "correlation" if is_correlation else "scheduled",
+                            "query": str(content.get("search") or ""),
+                            "cron": str(content.get("cron_schedule") or ""),
+                            "severity": str(content.get("alert.severity") or ""),
+                            "attack": [],
+                        }
+                    )
+                if len(entries) < page:
+                    break
+                offset += page
+                if offset >= 5000:  # bounded: an inventory, not a mirror
+                    break
+        return out
+
     def _headers(self) -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self._token}",
@@ -195,7 +267,7 @@ class SplunkConnector(BaseConnector):
             resp.raise_for_status()
             return self._extract_sid(resp)
 
-        index = ss[len("index=") :] if ss.startswith("index=") else "notable"
+        index = _safe_index(ss[len("index=") :]) if ss.startswith("index=") else "notable"
         resp = await client.post(
             f"{self._base_url}/services/search/jobs",
             headers=self._headers(),
@@ -269,7 +341,17 @@ class SplunkConnector(BaseConnector):
         flow into the fusion engine. The API layer wraps each row with
         connector identity so downstream consumers can tell sources apart.
         """
-        index = self._saved_search if self._saved_search.startswith("index=") else "notable"
+        # `saved_search` doubles as the federated-search index selector. A
+        # value like "index=main" names the index to search; `to_spl` prepends
+        # "index=" itself, so strip the leading "index=" here — otherwise the
+        # SPL became "search index=index=main", which Splunk refuses to parse,
+        # so every federated search over a self-hosted index (anything other
+        # than the default `notable`) returned zero rows with a swallowed
+        # error. Blank, or a saved-search name, falls back to `notable`.
+        if self._saved_search.startswith("index="):
+            index = _safe_index(self._saved_search[len("index=") :])
+        else:
+            index = "notable"
         spl = to_spl(unified, index=index)
         async with httpx.AsyncClient(timeout=60.0, verify=self._ssl_verify) as client:
             resp = await client.post(

@@ -17,12 +17,14 @@ type Config struct {
 	CacheMaxMemory string
 
 	// External Threat Intel APIs — open-source / freemium
-	AbuseIPDBAPIKey  string
-	VirusTotalAPIKey string
-	ShodanAPIKey     string
-	GreyNoiseAPIKey  string
-	URLScanAPIKey    string
-	IPInfoAPIKey     string
+	AbuseIPDBAPIKey    string
+	VirusTotalAPIKey   string
+	ShodanAPIKey       string
+	GreyNoiseAPIKey    string
+	URLScanAPIKey      string
+	IPInfoAPIKey       string
+	IP2LocationAPIKey  string
+	VPNDetectionAPIKey string
 
 	// External Threat Intel APIs — commercial
 	CybleAPIKey            string
@@ -40,10 +42,12 @@ type Config struct {
 	Intel471APIKey         string
 	DomainToolsUsername    string
 	DomainToolsAPIKey      string
-	RiskIQUsername         string
-	RiskIQAPIKey           string
 	CrowdstrikeIntelID     string
 	CrowdstrikeIntelSecret string
+
+	// Platform threat-intel feed lookup (services/threatintel)
+	ThreatIntelURL string
+	ServiceToken   string
 
 	// Rate limiting
 	RateLimitRPS   int
@@ -70,6 +74,8 @@ func Load() *Config {
 		GreyNoiseAPIKey:        getEnv("GREYNOISE_API_KEY", ""),
 		URLScanAPIKey:          getEnv("URLSCAN_API_KEY", ""),
 		IPInfoAPIKey:           getEnv("IPINFO_API_KEY", ""),
+		IP2LocationAPIKey:      getEnv("IP2LOCATION_IO_API_KEY", ""),
+		VPNDetectionAPIKey:     getEnv("VPNDETECTION_API_KEY", ""),
 		CybleAPIKey:            getEnv("CYBLE_API_KEY", ""),
 		CybleBaseURL:           getEnv("CYBLE_BASE_URL", ""),
 		RecordedFutureAPIKey:   getEnv("RECORDED_FUTURE_API_KEY", ""),
@@ -85,10 +91,10 @@ func Load() *Config {
 		Intel471APIKey:         getEnv("INTEL471_API_KEY", ""),
 		DomainToolsUsername:    getEnv("DOMAINTOOLS_USERNAME", ""),
 		DomainToolsAPIKey:      getEnv("DOMAINTOOLS_API_KEY", ""),
-		RiskIQUsername:         getEnv("RISKIQ_USERNAME", ""),
-		RiskIQAPIKey:           getEnv("RISKIQ_API_KEY", ""),
 		CrowdstrikeIntelID:     getEnv("CROWDSTRIKE_INTEL_CLIENT_ID", ""),
 		CrowdstrikeIntelSecret: getEnv("CROWDSTRIKE_INTEL_CLIENT_SECRET", ""),
+		ThreatIntelURL:         getEnv("THREATINTEL_SERVICE_URL", ""),
+		ServiceToken:           getEnv("AISOC_SERVICE_TOKEN", ""),
 		RateLimitRPS:           rateLimitRPS,
 		RateLimitBurst:         rateLimitBurst,
 		LogLevel:               getEnv("LOG_LEVEL", "info"),

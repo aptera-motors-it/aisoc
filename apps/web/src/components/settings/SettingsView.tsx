@@ -8,7 +8,7 @@
  *   - Workspace      Tenant / org-level metadata.
  *   - Integrations   Connectors managed via the connectorsApi.
  *   - API keys       Programmatic access (demo).
- *   - Notifications  Alerting preferences (localStorage).
+ *   - Notifications  Per-device alert preferences (localStorage + Web Push).
  *   - Appearance     Theme, density, motion (localStorage).
  *   - Audit log      Recent settings/security events (demo).
  *   - About          Build, license, support links.
@@ -25,7 +25,6 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { format, formatDistanceToNow } from 'date-fns';
 import toast from 'react-hot-toast';
 import {
-  ApiError,
   apiKeysApi,
   connectorsApi,
   deploymentApi,
@@ -58,7 +57,20 @@ import { LanguagePanel } from './LanguagePanel';
 import { useLocale } from '@/components/i18n/LocaleProvider';
 import { useTheme, type ThemePreference } from '@/components/theme/ThemeProvider';
 import { useConsoleVersion } from '@/hooks/useConsoleVersion';
+import { useUrlTab } from '@/hooks/useUrlTab';
+
+import { BYOKCard } from './BYOKCard';
+import { Field, KeyValue, StatusPill, Toggle, inputClass } from './formPrimitives';
 import { canUseDemoData } from '@/lib/demoFallback';
+import {
+  isAlertPushSeverity,
+  registerServiceWorker,
+  requestNotificationPermission,
+  saveAlertPushPreferences,
+  subscribeToPush,
+  syncPushNotificationSettings,
+  type AlertPushSeverity,
+} from '@/lib/pwa';
 import { rbacApi, authApi } from '@/lib/api';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -105,6 +117,7 @@ interface Preferences {
   emailDigestFrequency: 'realtime' | 'hourly' | 'daily' | 'off';
   defaultTimeRange: '15m' | '1h' | '24h' | '7d';
   desktopNotifications: boolean;
+  minimumAlertSeverity: AlertPushSeverity;
   copilotAutoOpen: boolean;
 }
 
@@ -116,6 +129,7 @@ const DEFAULT_PREFS: Preferences = {
   emailDigestFrequency: 'hourly',
   defaultTimeRange: '24h',
   desktopNotifications: true,
+  minimumAlertSeverity: 'high',
   copilotAutoOpen: false,
 };
 
@@ -266,7 +280,14 @@ function loadPreferences(): Preferences {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_PREFS;
-    return { ...DEFAULT_PREFS, ...(JSON.parse(raw) as Partial<Preferences>) };
+    const stored = JSON.parse(raw) as Partial<Preferences>;
+    return {
+      ...DEFAULT_PREFS,
+      ...stored,
+      minimumAlertSeverity: isAlertPushSeverity(stored.minimumAlertSeverity)
+        ? stored.minimumAlertSeverity
+        : 'high',
+    };
   } catch {
     return DEFAULT_PREFS;
   }
@@ -416,8 +437,10 @@ function tabLabel(id: TabId, t: (key: string) => string, english: string): strin
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
+const TAB_IDS = TABS.map(({ id }) => id);
+
 export function SettingsView() {
-  const [tab, setTab] = useState<TabId>('profile');
+  const [tab, setTab] = useUrlTab(TAB_IDS, 'profile');
   const { t } = useLocale();
 
   return (
@@ -447,6 +470,7 @@ export function SettingsView() {
                   <button
                     type="button"
                     onClick={() => setTab(entry.id)}
+                    aria-current={active ? 'page' : undefined}
                     className={clsx(
                       'flex w-full flex-col items-start gap-0.5 rounded-lg px-3 py-2.5 text-start text-sm transition-colors',
                       active
@@ -526,71 +550,6 @@ function PanelHeader({
   );
 }
 
-function Field({
-  label,
-  hint,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <label className="flex flex-col gap-1.5">
-      <span className="text-sm font-medium text-gray-300">{label}</span>
-      {children}
-      {hint ? <span className="text-xs text-gray-500">{hint}</span> : null}
-    </label>
-  );
-}
-
-function inputClass() {
-  return clsx(
-    'w-full rounded-lg border border-gray-700 bg-gray-950/60 px-3 py-2 text-sm text-gray-100',
-    'placeholder:text-gray-600 focus:border-blue-500/60 focus:outline-none focus:ring-1 focus:ring-blue-500/40',
-  );
-}
-
-function Toggle({
-  checked,
-  onChange,
-  label,
-  description,
-}: {
-  checked: boolean;
-  onChange: (next: boolean) => void;
-  label: string;
-  description?: string;
-}) {
-  return (
-    <div className="flex items-start justify-between gap-4 rounded-lg border border-gray-800 bg-gray-950/40 p-4">
-      <div className="min-w-0">
-        <p className="text-sm font-medium text-gray-200">{label}</p>
-        {description ? (
-          <p className="mt-1 text-xs text-gray-500">{description}</p>
-        ) : null}
-      </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        aria-label={label}
-        onClick={() => onChange(!checked)}
-        className={clsx(
-          'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/50',
-          checked ? 'bg-blue-500/80' : 'bg-gray-700',
-        )}
-      >
-        <span
-          className={clsx(
-            'inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform',
-            checked ? 'translate-x-5' : 'translate-x-0.5',
-          )}
-        />
-      </button>
-    </div>
-  );
-}
 
 // ─── Panel: Profile ───────────────────────────────────────────────────────────
 
@@ -952,7 +911,7 @@ function IntegrationsPanel() {
         description="Manage the connectors that stream telemetry into AiSOC."
         action={
           <Link
-            href="/connectors/new"
+            href="/connectors"
             className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500"
           >
             + Add connector
@@ -987,7 +946,7 @@ function IntegrationsPanel() {
             description="Add your first integration to start streaming events into AiSOC."
             action={
               <Link
-                href="/connectors/new"
+                href="/connectors"
                 className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500"
               >
                 Add connector
@@ -1161,7 +1120,14 @@ function ApiKeysPanel() {
     try {
       const created = await apiKeysApi.create({
         name: draftName.trim(),
-        scopes: ['cases:read', 'detection:read'],
+        // Read-only pair from the server's VALID_SCOPES. This used to send
+        // `detection:read`, a scope that has never existed (the real one is
+        // `rules:read`), so every Generate click 422'd and no key could be
+        // created from the UI at all (#1934). The API refuses unknown scopes
+        // rather than narrowing them, which is the right failure direction —
+        // the drift gate is test_api_key_ui_scope_drift.py, which pins this
+        // literal against VALID_SCOPES so the two lists cannot part again.
+        scopes: ['cases:read', 'alerts:read'],
       });
       // The raw secret is returned exactly once by the backend, so this is the
       // only moment it can be shown.
@@ -1351,22 +1317,101 @@ function NotificationsPanel() {
       savePreferences(next);
       return next;
     });
-    toast.success('Saved');
+    toast.success('Saved on this device');
+  };
+
+  // Saving to localStorage is not evidence of a working notification channel.
+  // Sync an existing subscription at the gateway, or explicitly enrol one
+  // from a user gesture so the permission prompt is permitted by browsers.
+  const updateAlertPush = async (next: Preferences, activate = false) => {
+    setPrefs(next);
+    const alertPreferences = {
+      minimumAlertSeverity: next.minimumAlertSeverity,
+      desktopNotifications: next.desktopNotifications,
+    };
+    const savedLocally = saveAlertPushPreferences(alertPreferences);
+    try {
+      if (activate) {
+        const permission = await requestNotificationPermission();
+        if (!permission.supported) throw new Error('This browser does not support Web Push');
+        if (permission.state !== 'granted') {
+          throw new Error('Allow notifications in your browser to enable alert push');
+        }
+        if (!await registerServiceWorker()) throw new Error('Service worker registration failed');
+        const subscription = await subscribeToPush({ alertPreferences });
+        if (!subscription) throw new Error('Web Push is not configured on the server');
+        if (savedLocally) toast.success('Alert push enabled on this device');
+        else toast('Alert push enabled, but preferences could not be saved locally.');
+        return;
+      }
+
+      const updated = await syncPushNotificationSettings(alertPreferences);
+      if (updated) {
+        if (savedLocally) toast.success('Alert push preferences applied to this device');
+        else toast('Alert push preferences applied, but could not be saved locally.');
+      } else if (savedLocally) {
+        toast(next.desktopNotifications
+          ? 'Saved locally. Enable Web Push to receive alerts.'
+          : 'Saved locally. No Web Push subscription is active on this device.');
+      } else {
+        toast.error('Could not save preferences locally. No Web Push subscription is active on this device.');
+      }
+    } catch (err) {
+      const status = savedLocally
+        ? 'Saved locally, but push could not be updated'
+        : 'Preferences could not be saved locally or applied to push';
+      toast.error(
+        `${status}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   };
 
   return (
     <div>
       <PanelHeader
         title="Notifications"
-        description="How AiSOC pings you when things happen."
+        description="Configure which new security alerts are pushed to this device."
       />
       <div className="space-y-3 px-6 py-5">
         <Toggle
           label="Desktop notifications"
-          description="Native browser notifications for new critical alerts."
+          description="Enable alert pages for this device. Agent approvals and on-call notices are separate."
           checked={prefs.desktopNotifications}
-          onChange={(v) => update('desktopNotifications', v)}
+          onChange={(v) => void updateAlertPush({ ...prefs, desktopNotifications: v }, v)}
         />
+        <div className="rounded-lg border border-gray-800 bg-gray-950/40 p-4 space-y-3">
+          <Field
+            label="Minimum alert risk to notify"
+            hint="Inclusive: High also notifies Critical; Medium adds Medium; Low includes all four levels."
+          >
+            <select
+              aria-label="Minimum alert risk to notify"
+              className={inputClass()}
+              value={prefs.minimumAlertSeverity}
+              onChange={(e) => void updateAlertPush({
+                ...prefs,
+                minimumAlertSeverity: e.target.value as AlertPushSeverity,
+              })}
+            >
+              <option value="critical">Critical only</option>
+              <option value="high">High and Critical (default)</option>
+              <option value="medium">Medium and above</option>
+              <option value="low">Low and above</option>
+            </select>
+          </Field>
+          <button
+            type="button"
+            className="rounded-lg border border-gray-700 px-3 py-2 text-sm text-gray-200 hover:bg-gray-800"
+            onClick={() => void updateAlertPush({ ...prefs, desktopNotifications: true }, true)}
+          >
+            Enable / refresh Web Push on this device
+          </button>
+          <p className="text-xs text-gray-500">
+            Web Push requires browser permission and VAPID configuration.
+            This per-device threshold affects fused alert push only, not the alert inbox,
+            email digests, playbook notifications, or approval requests.
+          </p>
+        </div>
         <Toggle
           label="Alert sounds"
           description="Play a short tone when a critical alert arrives."
@@ -1577,6 +1622,9 @@ const PROVIDER_LABEL: Record<LlmProvider, string> = {
   openai: 'OpenAI',
   anthropic: 'Anthropic',
   'azure-openai': 'Azure OpenAI',
+  'google-gemini': 'Google Gemini',
+  'google-vertex': 'Google Vertex AI',
+  'aws-bedrock': 'AWS Bedrock',
   'local-ollama': 'Local Ollama',
   'local-vllm': 'Local vLLM',
   'local-litellm': 'Local LiteLLM',
@@ -1890,682 +1938,8 @@ function LlmCard({
   );
 }
 
-// ─── BYOK helpers ─────────────────────────────────────────────────────────────
 
-const WRITABLE_PROVIDERS: readonly LlmWritableProvider[] = [
-  'openai',
-  'anthropic',
-  'azure-openai',
-  'local-ollama',
-  'local-vllm',
-  'local-litellm',
-  'custom',
-] as const;
 
-const PROVIDERS_REQUIRING_BASE_URL: ReadonlySet<LlmWritableProvider> = new Set([
-  'local-ollama',
-  'local-vllm',
-  'local-litellm',
-  'custom',
-]);
-
-const PROVIDERS_REQUIRING_API_KEY: ReadonlySet<LlmWritableProvider> = new Set([
-  'openai',
-  'anthropic',
-  'azure-openai',
-]);
-
-function providerHintFor(p: LlmWritableProvider): {
-  baseUrlPlaceholder: string;
-  baseUrlHint: string;
-} {
-  switch (p) {
-    case 'local-ollama':
-      return {
-        baseUrlPlaceholder: 'http://ollama.example.local:11434',
-        baseUrlHint: 'Point at your Ollama server (default port 11434).',
-      };
-    case 'local-vllm':
-      return {
-        baseUrlPlaceholder: 'http://vllm.example.local:8000/v1',
-        baseUrlHint: 'OpenAI-compatible vLLM endpoint, typically /v1.',
-      };
-    case 'local-litellm':
-      return {
-        baseUrlPlaceholder: 'http://litellm.example.local:4000',
-        baseUrlHint: 'LiteLLM proxy URL.',
-      };
-    case 'custom':
-      return {
-        baseUrlPlaceholder: 'https://internal-llm.example.com/v1',
-        baseUrlHint: 'OpenAI-compatible HTTP(S) endpoint.',
-      };
-    case 'azure-openai':
-      return {
-        baseUrlPlaceholder: 'https://my-resource.openai.azure.com',
-        baseUrlHint: 'Optional override for your Azure OpenAI resource.',
-      };
-    default:
-      return {
-        baseUrlPlaceholder: '',
-        baseUrlHint: '',
-      };
-  }
-}
-
-function extractApiDetail(err: unknown, fallback = 'Something went wrong.'): string {
-  if (err instanceof ApiError) {
-    if (err.body) {
-      try {
-        const parsed = JSON.parse(err.body);
-        if (parsed && typeof parsed.detail === 'string') return parsed.detail;
-      } catch {
-        // body wasn't JSON — fall through
-      }
-    }
-    return err.message || fallback;
-  }
-  if (err instanceof Error) return err.message || fallback;
-  return fallback;
-}
-
-// ─── Card: BYOK (write surface) ──────────────────────────────────────────────
-
-function BYOKCard({
-  credential,
-  isLoading,
-  error,
-  onChanged,
-}: {
-  credential: LlmCredentialView | null;
-  isLoading: boolean;
-  error: unknown;
-  onChanged: () => void;
-}) {
-  const [editing, setEditing] = useState(false);
-  const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const [testing, setTesting] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-
-  const [provider, setProvider] = useState<LlmWritableProvider>('openai');
-  const [baseUrl, setBaseUrl] = useState('');
-  const [model, setModel] = useState('');
-  const [apiKey, setApiKey] = useState('');
-  const [enabled, setEnabled] = useState(true);
-  const [formError, setFormError] = useState<string | null>(null);
-  const [discovering, setDiscovering] = useState(false);
-  // Remembers which base URL the list came from: a list fetched for one
-  // endpoint says nothing about another, so it is shown only while that base
-  // URL is still the one in the form.
-  const [discovery, setDiscovery] = useState<{
-    baseUrl: string;
-    result: LlmModelDiscoveryResult;
-  } | null>(null);
-
-  // Reset form whenever we enter edit mode (or the underlying credential
-  // moves while editing). Never preload the API key — it lives only in
-  // the vault on the server.
-  useEffect(() => {
-    if (!editing) {
-      setFormError(null);
-      setApiKey('');
-      return;
-    }
-    if (credential) {
-      setProvider(credential.provider);
-      setBaseUrl(credential.base_url ?? '');
-      setModel(credential.model ?? '');
-      setEnabled(credential.enabled);
-    } else {
-      setProvider('openai');
-      setBaseUrl('');
-      setModel('');
-      setEnabled(true);
-    }
-    setApiKey('');
-    setFormError(null);
-  }, [editing, credential]);
-
-  const requiresBaseUrl = PROVIDERS_REQUIRING_BASE_URL.has(provider);
-  const requiresApiKey = PROVIDERS_REQUIRING_API_KEY.has(provider);
-
-  // Only treat the existing key as "carry-over" when the user keeps the
-  // same provider — switching providers must require a fresh key.
-  const hasExistingKey = Boolean(
-    credential?.has_api_key && credential?.provider === provider,
-  );
-
-  const providerHint = useMemo(() => providerHintFor(provider), [provider]);
-
-  const onSave = async () => {
-    setFormError(null);
-    if (requiresBaseUrl && !baseUrl.trim()) {
-      setFormError(`${PROVIDER_LABEL[provider]} requires a base URL.`);
-      return;
-    }
-    if (requiresApiKey && !apiKey.trim() && !hasExistingKey) {
-      setFormError(`${PROVIDER_LABEL[provider]} requires an API key.`);
-      return;
-    }
-
-    const payload: LlmCredentialUpsert = {
-      provider,
-      base_url: baseUrl.trim() ? baseUrl.trim() : null,
-      model: model.trim() ? model.trim() : null,
-      api_key: apiKey.trim() ? apiKey.trim() : null,
-      enabled,
-    };
-
-    setSubmitting(true);
-    try {
-      await deploymentApi.upsertLlmCredential(payload);
-      toast.success(
-        credential ? 'BYOK credential updated.' : 'BYOK credential saved.',
-      );
-      setEditing(false);
-      onChanged();
-    } catch (err) {
-      const detail = extractApiDetail(err, 'Could not save BYOK credential.');
-      setFormError(detail);
-      toast.error(detail);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const onCancel = () => {
-    setEditing(false);
-  };
-
-  // Ask the custom endpoint which chat models it serves. Uses what is in the
-  // form, so it works before the credential is saved; a blank key means "use
-  // the stored one", which the server sends only to the stored base URL. On
-  // any failure the list stays empty and the typed model id is what is saved.
-  const onDiscoverClick = async () => {
-    const target = baseUrl.trim();
-    setDiscovering(true);
-    try {
-      const result = await deploymentApi.discoverLlmModels({
-        base_url: target ? target : null,
-        api_key: apiKey.trim() ? apiKey.trim() : null,
-      });
-      setDiscovery({ baseUrl: target, result });
-    } catch (err) {
-      setDiscovery({
-        baseUrl: target,
-        result: {
-          outcome: 'refused',
-          detail: extractApiDetail(err, 'Could not list models.'),
-          models: [],
-          listed: 0,
-          excluded: 0,
-          truncated: false,
-        },
-      });
-    } finally {
-      setDiscovering(false);
-    }
-  };
-
-  const shownDiscovery =
-    provider === 'custom' && discovery && discovery.baseUrl === baseUrl.trim()
-      ? discovery.result
-      : null;
-  const discoveredModels = shownDiscovery?.models ?? [];
-
-  // One real call with the saved credential. Reports four outcomes, and
-  // `unverified` is deliberately not an error: an air-gapped deployment
-  // refusing the egress is the posture working, and a red toast there would
-  // send an operator to rotate a key that is fine.
-  const onTestClick = async () => {
-    setTesting(true);
-    try {
-      const result = await deploymentApi.testLlmCredential();
-      const where = result.model ? ` (${result.model})` : '';
-      if (result.outcome === 'ok') {
-        toast.success(`${result.detail}${where}`);
-      } else if (result.outcome === 'unverified') {
-        toast(result.detail);
-      } else {
-        toast.error(result.detail);
-      }
-    } catch (err) {
-      toast.error(extractApiDetail(err, 'Could not test the credential.'));
-    } finally {
-      setTesting(false);
-    }
-  };
-
-  const onDeleteClick = async () => {
-    if (!confirmingDelete) {
-      setConfirmingDelete(true);
-      return;
-    }
-    setSubmitting(true);
-    try {
-      await deploymentApi.deleteLlmCredential();
-      toast.success(
-        'BYOK credential removed. Falling back to platform defaults.',
-      );
-      setConfirmingDelete(false);
-      onChanged();
-    } catch (err) {
-      toast.error(extractApiDetail(err, 'Could not remove BYOK credential.'));
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  if (isLoading && !credential) {
-    return <Skeleton className="h-32 w-full rounded-lg" />;
-  }
-
-  // Credential fetch is independent of the read-only LLM snapshot, so a
-  // failure here shouldn't poison the rest of the panel — render a soft
-  // inline notice instead.
-  if (error) {
-    return (
-      <section className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-4">
-        <p className="text-sm font-medium text-amber-200">
-          BYOK panel unavailable
-        </p>
-        <p className="mt-1 text-xs text-amber-300/70">
-          {extractApiDetail(error, 'Could not load tenant LLM credential.')}
-        </p>
-      </section>
-    );
-  }
-
-  // ── VIEW: have credential, not editing ──────────────────────────────────
-  if (credential && !editing) {
-    return (
-      <section className="rounded-lg border border-gray-800 bg-gray-950/40 p-5">
-        <header className="flex items-start justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h3 className="text-sm font-semibold text-gray-200">
-                Bring-your-own-LLM (BYOK)
-              </h3>
-              {credential.enabled ? (
-                <StatusPill tone="emerald" label="Active" />
-              ) : (
-                <StatusPill tone="gray" label="Disabled" />
-              )}
-            </div>
-            <p className="mt-1 text-xs text-gray-500">
-              Per-tenant override for this AiSOC workspace. The platform
-              uses these settings instead of the pod-level defaults.
-            </p>
-          </div>
-          <div className="flex shrink-0 gap-2">
-            <button
-              type="button"
-              onClick={onTestClick}
-              disabled={testing || submitting}
-              className="rounded-md border border-gray-700 bg-gray-900 px-3 py-1.5 text-xs font-medium text-gray-200 hover:bg-gray-800 disabled:opacity-50"
-            >
-              {testing ? 'Testing…' : 'Test'}
-            </button>
-            <button
-              type="button"
-              onClick={() => setEditing(true)}
-              className="rounded-md border border-gray-700 bg-gray-900 px-3 py-1.5 text-xs font-medium text-gray-200 hover:bg-gray-800"
-            >
-              Edit
-            </button>
-            <button
-              type="button"
-              onClick={onDeleteClick}
-              disabled={submitting}
-              className={clsx(
-                'rounded-md px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50',
-                confirmingDelete
-                  ? 'border border-red-500/50 bg-red-500/15 text-red-200 hover:bg-red-500/25'
-                  : 'border border-gray-700 bg-gray-900 text-gray-200 hover:bg-gray-800',
-              )}
-            >
-              {confirmingDelete ? 'Confirm remove' : 'Remove'}
-            </button>
-          </div>
-        </header>
-        <dl className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          <KeyValue label="Provider">
-            <span className="text-sm text-gray-200">
-              {PROVIDER_LABEL[credential.provider]}
-            </span>
-          </KeyValue>
-          <KeyValue label="Endpoint">
-            {credential.base_url ? (
-              <span className="break-all font-mono text-xs text-gray-300">
-                {credential.base_url}
-              </span>
-            ) : (
-              <span className="text-xs text-gray-500">Provider default</span>
-            )}
-          </KeyValue>
-          <KeyValue label="Model">
-            {credential.model ? (
-              <span className="font-mono text-xs text-gray-300">
-                {credential.model}
-              </span>
-            ) : (
-              <span className="text-xs text-gray-500">Provider default</span>
-            )}
-          </KeyValue>
-          <KeyValue label="API key">
-            <span
-              className={clsx(
-                'inline-flex items-center gap-1.5 text-xs',
-                credential.has_api_key ? 'text-emerald-300' : 'text-gray-400',
-              )}
-            >
-              <span
-                aria-hidden
-                className={clsx(
-                  'inline-block h-1.5 w-1.5 rounded-full',
-                  credential.has_api_key ? 'bg-emerald-400' : 'bg-gray-600',
-                )}
-              />
-              {credential.has_api_key ? 'Set (vault-encrypted)' : 'Not set'}
-            </span>
-          </KeyValue>
-          <KeyValue label="Last rotated">
-            {credential.last_rotated_at ? (
-              <span
-                className="text-xs text-gray-300"
-                title={credential.last_rotated_at}
-              >
-                {formatDistanceToNow(new Date(credential.last_rotated_at), {
-                  addSuffix: true,
-                })}
-              </span>
-            ) : (
-              <span className="text-xs text-gray-500">Never</span>
-            )}
-          </KeyValue>
-          <KeyValue label="Updated">
-            <span
-              className="text-xs text-gray-300"
-              title={credential.updated_at}
-            >
-              {formatDistanceToNow(new Date(credential.updated_at), {
-                addSuffix: true,
-              })}
-            </span>
-          </KeyValue>
-        </dl>
-        {confirmingDelete ? (
-          <p className="mt-4 text-xs text-amber-300/80">
-            Click <span className="font-semibold">Confirm remove</span> again
-            to delete this credential. The platform will fall back to the
-            pod-level LLM defaults.
-            <button
-              type="button"
-              onClick={() => setConfirmingDelete(false)}
-              className="ml-2 underline hover:text-amber-200"
-            >
-              Cancel
-            </button>
-          </p>
-        ) : null}
-      </section>
-    );
-  }
-
-  // ── EMPTY: no credential, not editing ────────────────────────────────────
-  if (!credential && !editing) {
-    return (
-      <section className="rounded-lg border border-gray-800 bg-gray-950/40 p-5">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h3 className="text-sm font-semibold text-gray-200">
-              Bring-your-own-LLM (BYOK)
-            </h3>
-            <p className="mt-1 text-xs text-gray-500">
-              No tenant override configured. Investigations use the pod-level
-              defaults shown above. Configure BYOK to point this tenant at
-              your own provider — keys are stored vault-encrypted.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setEditing(true)}
-            className="shrink-0 rounded-md border border-blue-500/50 bg-blue-500/15 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-500/25"
-          >
-            Configure BYOK
-          </button>
-        </div>
-      </section>
-    );
-  }
-
-  // ── EDIT: form (creating or editing) ─────────────────────────────────────
-  return (
-    <section className="rounded-lg border border-blue-500/30 bg-blue-500/5 p-5">
-      <header className="mb-4">
-        <h3 className="text-sm font-semibold text-gray-200">
-          {credential ? 'Edit BYOK credential' : 'Configure BYOK credential'}
-        </h3>
-        <p className="mt-1 text-xs text-gray-500">
-          API keys are encrypted with the platform credential vault before
-          persistence and are never returned to the UI.
-        </p>
-      </header>
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <Field label="Provider">
-          <select
-            value={provider}
-            onChange={e => setProvider(e.target.value as LlmWritableProvider)}
-            disabled={submitting}
-            className={inputClass()}
-          >
-            {WRITABLE_PROVIDERS.map(p => (
-              <option key={p} value={p}>
-                {PROVIDER_LABEL[p]}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field
-          label="Model"
-          hint="Provider-specific identifier (e.g. 'gpt-4o-mini', 'llama3.1:8b'). Leave blank for provider default."
-        >
-          <input
-            type="text"
-            value={model}
-            onChange={e => setModel(e.target.value)}
-            placeholder="provider default"
-            disabled={submitting}
-            className={inputClass()}
-          />
-        </Field>
-        <Field
-          label={`Base URL${requiresBaseUrl ? ' *' : ''}`}
-          hint={
-            requiresBaseUrl
-              ? `Required. ${providerHint.baseUrlHint}`
-              : providerHint.baseUrlHint
-              ? `Optional override. ${providerHint.baseUrlHint}`
-              : 'Optional override. Leave blank to use the provider default.'
-          }
-        >
-          <input
-            type="url"
-            value={baseUrl}
-            onChange={e => setBaseUrl(e.target.value)}
-            placeholder={providerHint.baseUrlPlaceholder}
-            disabled={submitting}
-            className={inputClass()}
-          />
-        </Field>
-        <Field
-          label={`API key${requiresApiKey && !hasExistingKey ? ' *' : ''}`}
-          hint={
-            hasExistingKey
-              ? 'A key is already stored. Leave blank to keep it; type a new value to rotate.'
-              : requiresApiKey
-              ? 'Required for hosted SaaS providers. Vault-encrypted before storage.'
-              : 'Optional — most local providers do not require auth.'
-          }
-        >
-          <input
-            type="password"
-            autoComplete="new-password"
-            value={apiKey}
-            onChange={e => setApiKey(e.target.value)}
-            placeholder={
-              hasExistingKey ? '•••••••• (unchanged)' : 'paste your API key'
-            }
-            disabled={submitting}
-            className={inputClass()}
-          />
-        </Field>
-      </div>
-      {provider === 'custom' ? (
-        <div className="mt-4 flex flex-col gap-2">
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <button
-              type="button"
-              onClick={onDiscoverClick}
-              disabled={discovering || submitting || !baseUrl.trim()}
-              className="shrink-0 rounded-md border border-gray-700 bg-gray-900 px-3 py-1.5 text-xs font-medium text-gray-200 hover:bg-gray-800 disabled:opacity-50"
-            >
-              {discovering ? 'Listing models…' : 'List models from endpoint'}
-            </button>
-            {discoveredModels.length > 0 ? (
-              <select
-                aria-label="Discovered chat models"
-                value={discoveredModels.some(m => m.id === model) ? model : ''}
-                onChange={e => {
-                  if (e.target.value) setModel(e.target.value);
-                }}
-                disabled={submitting}
-                className={inputClass()}
-              >
-                <option value="">Choose a discovered model…</option>
-                {discoveredModels.map(m => (
-                  <option key={m.id} value={m.id}>
-                    {m.name && m.name !== m.id ? `${m.id} — ${m.name}` : m.id}
-                  </option>
-                ))}
-              </select>
-            ) : null}
-          </div>
-          {shownDiscovery ? (
-            <p
-              role="status"
-              className={clsx(
-                'text-xs',
-                shownDiscovery.outcome === 'ok' && discoveredModels.length > 0
-                  ? 'text-gray-400'
-                  : 'text-amber-300/80',
-              )}
-            >
-              {shownDiscovery.outcome === 'ok' && discoveredModels.length > 0
-                ? `${discoveredModels.length} chat model${
-                    discoveredModels.length === 1 ? '' : 's'
-                  } of ${shownDiscovery.listed} listed by the endpoint${
-                    shownDiscovery.excluded > 0
-                      ? ` (${shownDiscovery.excluded} image, audio, embedding or other non-chat entries hidden)`
-                      : ''
-                  }.${
-                    shownDiscovery.truncated ? ' Only the first part of a longer list is shown.' : ''
-                  } Pick one, or type any id in the Model field.`
-                : `${shownDiscovery.detail} The Model field still accepts a typed id.`}
-            </p>
-          ) : (
-            <p className="text-xs text-gray-500">
-              Asks the endpoint&apos;s <code className="font-mono">/models</code>{' '}
-              for the chat models it serves. Optional — a typed model id
-              always works.
-            </p>
-          )}
-        </div>
-      ) : null}
-      <div className="mt-4">
-        <Toggle
-          checked={enabled}
-          onChange={setEnabled}
-          label="Use this credential"
-          description="When disabled, the platform falls back to the pod-level defaults shown above without deleting your saved settings."
-        />
-      </div>
-      {formError ? (
-        <p className="mt-4 rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-xs text-red-200">
-          {formError}
-        </p>
-      ) : null}
-      <footer className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-        <button
-          type="button"
-          onClick={onCancel}
-          disabled={submitting}
-          className="rounded-md border border-gray-700 bg-gray-900 px-4 py-2 text-sm font-medium text-gray-200 hover:bg-gray-800 disabled:opacity-50"
-        >
-          Cancel
-        </button>
-        <button
-          type="button"
-          onClick={onSave}
-          disabled={submitting}
-          className="rounded-md bg-blue-500/80 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
-        >
-          {submitting
-            ? 'Saving…'
-            : credential
-            ? 'Save changes'
-            : 'Save credential'}
-        </button>
-      </footer>
-    </section>
-  );
-}
-
-function KeyValue({
-  label,
-  children,
-}: {
-  label: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="flex flex-col gap-1">
-      <dt className="text-[11px] uppercase tracking-wide text-gray-500">
-        {label}
-      </dt>
-      <dd className="text-sm text-gray-200">{children}</dd>
-    </div>
-  );
-}
-
-function StatusPill({
-  tone,
-  label,
-}: {
-  tone: 'emerald' | 'amber' | 'red' | 'gray';
-  label: string;
-}) {
-  const cls = clsx(
-    'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium',
-    tone === 'emerald' && 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200',
-    tone === 'amber' && 'border-amber-500/40 bg-amber-500/10 text-amber-200',
-    tone === 'red' && 'border-red-500/40 bg-red-500/10 text-red-200',
-    tone === 'gray' && 'border-gray-700 bg-gray-900 text-gray-300',
-  );
-  const dotCls = clsx(
-    'inline-block h-1.5 w-1.5 rounded-full',
-    tone === 'emerald' && 'bg-emerald-400',
-    tone === 'amber' && 'bg-amber-400',
-    tone === 'red' && 'bg-red-400',
-    tone === 'gray' && 'bg-gray-500',
-  );
-  return (
-    <span className={cls}>
-      <span aria-hidden className={dotCls} />
-      {label}
-    </span>
-  );
-}
 
 // ─── Panel: Audit ─────────────────────────────────────────────────────────────
 
@@ -2639,7 +2013,7 @@ function AboutPanel() {
     <div>
       <PanelHeader
         title="About AiSOC"
-        description="Open-source SOC platform — community-built, MIT licensed."
+        description="Open-source SOC platform — community-built, AGPL-3.0 licensed."
       />
       <div className="grid gap-4 px-6 py-5 sm:grid-cols-2">
         <InfoTile
@@ -2647,7 +2021,7 @@ function AboutPanel() {
           value={version === null ? 'Loading…' : version === 'unknown' ? 'Unknown' : `v${version}`}
         />
         <InfoTile label="Build" value="Self-hosted • Docker Compose" />
-        <InfoTile label="License" value="MIT" />
+        <InfoTile label="License" value="AGPL-3.0" />
         <InfoTile label="Source" value="github.com/beenuar/AiSOC" mono />
       </div>
       <div className="border-t border-gray-800 px-6 py-5 text-sm text-gray-400">

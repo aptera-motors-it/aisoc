@@ -24,7 +24,7 @@ export const metadata: Metadata = {
 };
 
 const QUOTE_LINES = [
-  'AiSOC is an MIT-licensed AI Security Operations Center: a self-hostable agent loop, a click-and-connect connector catalogue, and a public benchmark — released under MIT so any team can run, audit, and modify the full stack.',
+  'AiSOC is an AGPL-3.0-licensed AI Security Operations Center: a self-hostable agent loop, a click-and-connect connector catalogue, and a public benchmark — released under AGPL-3.0 so any team can run, audit, and modify the full stack.',
 ];
 
 const QUOTABLE_ARTEFACTS: Array<{ label: string; href: string }> = [
@@ -65,12 +65,17 @@ export default function PressPage() {
             We do not ship a downloadable press kit — every artefact a
             journalist, analyst, or organiser typically asks for is
             either in the public repo or in this page. If you need a
-            quote, a podcast guest, or a conference talk, write to{' '}
+            quote, a podcast guest, or a conference talk, start a thread in{' '}
+            {/* Was a mailto at a domain that publishes no MX record, so the
+                address bounced. Discussions is the contact channel
+                SUPPORT.md names. */}
             <a
-              href="mailto:press@tryaisoc.com"
+              href="https://github.com/beenuar/AiSOC/discussions"
+              target="_blank"
+              rel="noreferrer"
               className="text-brand-300 underline decoration-brand-500/40 underline-offset-2"
             >
-              press@tryaisoc.com
+              GitHub Discussions
             </a>
             .
           </p>

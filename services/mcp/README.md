@@ -2,7 +2,7 @@
 
 The [Model Context Protocol](https://modelcontextprotocol.io) server for **AiSOC** — connects Claude Desktop, Cursor, Continue.dev, Cody, and any MCP-aware assistant to your alerts, cases, detections, event lake, and the agent decision ledger.
 
-[![license](https://img.shields.io/badge/license-MIT-22c55e.svg)](https://github.com/beenuar/AiSOC/blob/main/LICENSE)
+[![license](https://img.shields.io/badge/license-AGPL--3.0-22c55e.svg)](https://github.com/beenuar/AiSOC/blob/main/LICENSE)
 [![install](https://img.shields.io/badge/install-monorepo%20source%20build-blue)](#install)
 [![npm](https://img.shields.io/badge/npm-ready%2C%20unpublished-f59e0b)](#packaging-status)
 
@@ -103,7 +103,7 @@ Print the resolved paths for your own machine with `node dist/index.js install -
 
 ## Tools exposed
 
-The server advertises **19 tools**. Discovery tools list things, deep-dive tools fetch one thing, the lake pair runs governed SELECTs over the warm tier, and the replay tools expose the agent's own reasoning.
+The server advertises **21 tools**. Discovery tools list things, deep-dive tools fetch one thing, the lake pair runs governed SELECTs over the warm tier, and the replay tools expose the agent's own reasoning.
 
 Every tool carries MCP behaviour annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), so a client that takes them seriously can decide what it may call without an operator vouching for each tool by name. **Seventeen of the eighteen are read-only.** The exception is `aisoc_run_investigation`, which starts an agent run, and it is annotated as such rather than being quietly marked read-only. No tool is annotated destructive, because none is.
 
@@ -282,4 +282,4 @@ It deliberately declares **no `packages` entry**. That field is optional in the 
 
 ## License
 
-MIT — see [LICENSE](https://github.com/beenuar/AiSOC/blob/main/LICENSE). Bug reports and PRs welcome at [github.com/beenuar/AiSOC](https://github.com/beenuar/AiSOC).
+AGPL-3.0 — see [LICENSE](https://github.com/beenuar/AiSOC/blob/main/LICENSE). Bug reports and PRs welcome at [github.com/beenuar/AiSOC](https://github.com/beenuar/AiSOC).

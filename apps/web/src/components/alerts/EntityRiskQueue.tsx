@@ -13,6 +13,7 @@
 
 import { useState } from 'react';
 import useSWR from 'swr';
+import Link from 'next/link';
 import { clsx } from 'clsx';
 import { formatDistanceToNow } from 'date-fns';
 import {
@@ -25,6 +26,8 @@ import {
 } from '@/lib/api';
 import { useLocale } from '@/components/i18n/LocaleProvider';
 import { demoFallback } from '@/lib/demoFallback';
+import { entityAlertsHref } from '@/lib/alertEntityFilter';
+import { Sparkline } from '@/components/viz';
 
 // ─── Visual config ───────────────────────────────────────────────────────────
 
@@ -52,8 +55,12 @@ const MOCK_ENTITIES: EntityRiskRecord[] = [
     score: 92.4, display_score: 92, threshold: 80, promoted: true, promoted_incident_id: null, alert_count: 8,
     severity_histogram: { critical: 2, high: 3, medium: 2, low: 1, info: 0 },
     first_seen: '2026-05-06T06:15:00Z', last_seen: '2026-05-06T12:42:00Z',
+    hosts: [
+      { name: 'FIN-LAPTOP-07', alert_count: 5, last_seen: '2026-05-06T12:42:00Z' },
+      { name: 'VPN-GW-01', alert_count: 3, last_seen: '2026-05-06T11:30:00Z' },
+    ],
     contributions: [
-      { alert_id: 'ALT-4021', title: 'Impossible Travel Detected', severity: 'critical' as AlertSeverity, source: 'Okta', raw_points: 28, observed_at: '2026-05-06T12:42:00Z' },
+      { alert_id: 'ALT-4021', title: 'Impossible Travel Detected', severity: 'critical' as AlertSeverity, source: 'Okta', raw_points: 28, observed_at: '2026-05-06T12:42:00Z', host: 'FIN-LAPTOP-07' },
       { alert_id: 'ALT-4018', title: 'Suspicious MFA Reset', severity: 'high' as AlertSeverity, source: 'Azure AD', raw_points: 18, observed_at: '2026-05-06T11:30:00Z' },
       { alert_id: 'ALT-4015', title: 'Bulk File Download from SharePoint', severity: 'high' as AlertSeverity, source: 'Microsoft 365', raw_points: 15, observed_at: '2026-05-06T10:15:00Z' },
     ],
@@ -334,6 +341,27 @@ function EntityRow({
             </span>
           )}
         </div>
+        {(record.hosts?.length ?? 0) > 0 && (
+          <div className="flex items-center gap-1.5 mt-1 min-w-0" data-testid="entity-hosts">
+            <span className="text-[10px] uppercase tracking-wider text-gray-600 shrink-0">
+              Seen on
+            </span>
+            {(record.hosts ?? []).slice(0, 3).map((host) => (
+              <span
+                key={host.name}
+                className="truncate rounded bg-gray-800/80 px-1.5 py-0.5 font-mono text-[11px] text-gray-300"
+                title={`${host.alert_count} alert${host.alert_count === 1 ? '' : 's'} on ${host.name}`}
+              >
+                {host.name}
+              </span>
+            ))}
+            {(record.hosts?.length ?? 0) > 3 && (
+              <span className="shrink-0 text-[11px] text-gray-500">
+                +{(record.hosts?.length ?? 0) - 3}
+              </span>
+            )}
+          </div>
+        )}
         <div className="flex items-center gap-3 mt-1">
           <span className="text-xs text-gray-500">
             {record.alert_count} alert{record.alert_count === 1 ? '' : 's'}
@@ -349,6 +377,28 @@ function EntityRow({
           </span>
         </div>
       </div>
+
+      {/* Risk-contribution sparkline (UI program Phase 1): the raw points
+          of the entity's contributing alerts, oldest → newest — a real
+          series the API already returns, so the chip shows *how* this
+          entity earned its score (one spike vs a steady accumulation).
+          Fewer than two contributions renders nothing rather than a
+          fabricated flat line. */}
+      {record.contributions.length >= 2 && (
+        <span className={clsx('hidden shrink-0 sm:inline-flex', band.text)}>
+          <Sparkline
+            points={[...record.contributions]
+              .sort(
+                (a, b) =>
+                  new Date(a.observed_at).getTime() - new Date(b.observed_at).getTime(),
+              )
+              .map((contribution) => contribution.raw_points)}
+            width={72}
+            height={20}
+            ariaLabel={`Risk contributions over time for ${record.entity_value}`}
+          />
+        </span>
+      )}
 
       <ScoreBar score={record.score} threshold={record.threshold} />
 
@@ -368,9 +418,11 @@ function EntityRow({
 function EntityDetailDrawer({
   entity,
   onClose,
+  onViewAlerts,
 }: {
   entity: EntityRiskRecord;
   onClose: () => void;
+  onViewAlerts?: () => void;
 }) {
   const { t } = useLocale();
   const cfg = ENTITY_TYPE_CONFIG[entity.entity_type] ?? ENTITY_TYPE_CONFIG.user;
@@ -383,6 +435,7 @@ function EntityDetailDrawer({
   );
   const record = data ?? entity;
   const band = bandFor(record.score, record.threshold);
+  const alertsHref = entityAlertsHref(record.entity_type, record.entity_value);
 
   return (
     <div className="fixed inset-0 z-50 flex">
@@ -460,7 +513,50 @@ function EntityDetailDrawer({
             </div>
           )}
 
+          {(record.hosts?.length ?? 0) > 0 && (
+            <div>
+              <h3 className="text-xs uppercase tracking-wider text-gray-500 mb-2">
+                Seen on
+              </h3>
+              <ul className="space-y-1" data-testid="entity-hosts-detail">
+                {(record.hosts ?? []).map((host) => (
+                  <li
+                    key={host.name}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-gray-800/60 bg-gray-900/40 px-3 py-1.5 text-sm"
+                  >
+                    <span className="truncate font-mono text-gray-200">{host.name}</span>
+                    <span className="shrink-0 text-[11px] text-gray-500">
+                      {host.alert_count} alert{host.alert_count === 1 ? '' : 's'}
+                      {host.last_seen && (
+                        <span suppressHydrationWarning>
+                          {' · '}
+                          {formatDistanceToNow(new Date(host.last_seen), { addSuffix: true })}
+                        </span>
+                      )}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <div>
+            <Link
+              href={alertsHref}
+              onNavigate={() => {
+                // If only the local tab changed, navigating to this same URL
+                // cannot update useSearchParams. Otherwise let navigation
+                // install the entity filters before mounting the alert grid.
+                const target = new URL(alertsHref, window.location.href);
+                if (target.pathname === window.location.pathname && target.search === window.location.search) {
+                  onViewAlerts?.();
+                }
+              }}
+              className="mb-3 inline-flex rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 py-2 text-sm text-blue-300 hover:bg-blue-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-400"
+            >
+              View all alerts for this entity
+            </Link>
+            <p className="mb-3 text-xs text-gray-500">Includes matching alerts outside the current risk window.</p>
             <h3 className="text-xs uppercase tracking-wider text-gray-500 mb-2">
               Contributing alerts
             </h3>
@@ -493,6 +589,12 @@ function EntityDetailDrawer({
                       <div className="flex items-center gap-2 mt-0.5 text-[11px] text-gray-500">
                         {c.source && <span>{c.source}</span>}
                         {c.source && <span className="text-gray-700">·</span>}
+                        {c.host && (
+                          <>
+                            <span className="truncate font-mono text-gray-400">{c.host}</span>
+                            <span className="text-gray-700">·</span>
+                          </>
+                        )}
                         <span suppressHydrationWarning>
                           {formatDistanceToNow(new Date(c.observed_at), {
                             addSuffix: true,
@@ -513,7 +615,7 @@ function EntityDetailDrawer({
 
 // ─── Main view ───────────────────────────────────────────────────────────────
 
-export function EntityRiskQueue() {
+export function EntityRiskQueue({ onViewAlerts }: { onViewAlerts?: () => void } = {}) {
   const { t } = useLocale();
   const [promotedOnly, setPromotedOnly] = useState(false);
   const [selected, setSelected] = useState<EntityRiskRecord | null>(null);
@@ -695,6 +797,7 @@ export function EntityRiskQueue() {
         <EntityDetailDrawer
           entity={selected}
           onClose={() => setSelected(null)}
+          onViewAlerts={onViewAlerts}
         />
       )}
     </div>

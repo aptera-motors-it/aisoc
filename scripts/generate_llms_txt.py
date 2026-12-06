@@ -284,7 +284,7 @@ def render_llms_txt(
 > security telemetry from {connectors} first-party connectors, normalises it to OCSF,
 > correlates it into alerts, and runs LLM agents that triage and investigate them.
 > Every agent decision is written to an investigation ledger, so the reasoning
-> behind a verdict can be replayed step by step. MIT licensed. Current version {ver}.
+> behind a verdict can be replayed step by step. AGPL-3.0 licensed. Current version {ver}.
 
 AiSOC is built and maintained by the AiSOC community. It is a complete SOC
 platform rather than a single tool: ingestion, detection, correlation, agent
@@ -293,7 +293,7 @@ grades the agents all live in one monorepo.
 
 Key facts a summary should get right:
 
-- **License:** MIT. Self-hosting is the primary deployment model; there is no
+- **License:** AGPL-3.0. Self-hosting is the primary deployment model; there is no
   feature gate between a hosted and a self-hosted install.
 - **Install:** `make up` brings up the core profile — {core_services} long-running services —
   with no credentials. It generates its own secrets, creates an administrator,
@@ -390,7 +390,7 @@ def render_llms_full_txt(
 
 {GENERATED_BANNER}
 
-> AiSOC is an open-source, self-hostable AI Security Operations Center, MIT
+> AiSOC is an open-source, self-hostable AI Security Operations Center, AGPL-3.0
 > licensed and maintained by the AiSOC community. Version {ver}.
 > Repository: {REPO_URL}. Documentation: {d}/.
 
@@ -734,7 +734,7 @@ third-party tool's defaults as false.
 
 ## Licence and provenance
 
-MIT. Copyright the AiSOC contributors. Contributions are accepted through pull
+AGPL-3.0. Copyright the AiSOC contributors. Contributions are accepted through pull
 requests at {REPO_URL}; see {d}/docs/contributing/guidelines.
 """
 
@@ -797,7 +797,14 @@ def main(argv: list[str]) -> int:
         return 1
 
     if args.check:
-        drift = [path for path, content in outputs.items() if not path.is_file() or path.read_text(encoding="utf-8") != content]
+        # Bytes, not text: a text read translates CRLF away, so a file written
+        # on Windows matched the Linux-built content and the drift this gate
+        # exists to catch stayed invisible.
+        drift = [
+            path
+            for path, content in outputs.items()
+            if not path.is_file() or path.read_bytes() != content.encode("utf-8") or b"\r" in path.read_bytes()
+        ]
         if drift:
             print("LLMS-TXT GATE FAILED:", file=sys.stderr)
             for path in drift:
@@ -813,7 +820,7 @@ def main(argv: list[str]) -> int:
 
     STATIC_DIR.mkdir(parents=True, exist_ok=True)
     for path, content in outputs.items():
-        path.write_text(content, encoding="utf-8")
+        path.write_text(content, encoding="utf-8", newline="\n")
         print(f"wrote {path.relative_to(REPO_ROOT)} ({len(content.splitlines())} lines)")
     return 0
 

@@ -14,12 +14,12 @@ export const metadata: Metadata = {
   // brand name.
   title: { absolute: 'Why AiSOC is open source' },
   description:
-    'AiSOC is MIT-licensed and self-hostable, with the agent loop and prompt templates in the repo. This page explains why that posture matters for regulated buyers and what the trade-offs are.',
+    'AiSOC is AGPL-3.0-licensed and self-hostable, with the agent loop and prompt templates in the repo. This page explains why that posture matters for regulated buyers and what the trade-offs are.',
   alternates: { canonical: '/why-open-source' },
   openGraph: {
     title: 'Why AiSOC is open source',
     description:
-      'AiSOC is MIT-licensed and self-hostable. The agent loop and prompts are in the repo, and a 200-incident eval harness runs in CI.',
+      'AiSOC is AGPL-3.0-licensed and self-hostable. The agent loop and prompts are in the repo, and a 200-incident eval harness runs in CI.',
     type: 'article',
   },
 };
@@ -36,7 +36,7 @@ const PILLARS = [
     body: 'A 200-incident eval suite runs on every PR targeting main / develop. Alert reduction is measured against RawAlert.correlation_key() — the grouping the fusion Correlator actually calls — on a separately generated 1,000-alert noisy stream; a legacy in-test suite groups on different dimensions and is retained for continuity, not as a description of this product. Three further gates (MITRE tactic, completeness, response quality, against the 200-incident dataset) are substrate self-consistency checks. The harness, the dataset, the rubric, and historical results are in the repo. The benchmark page documents what each metric measures and what it does not.',
   },
   {
-    label: 'MIT, end-to-end',
+    label: 'AGPL-3.0, end-to-end',
     href: 'https://github.com/beenuar/AiSOC/blob/main/LICENSE',
     body: 'No CLA, no SSPL, no BSL conversion clause, no open-core with the agent in a private repo. The licence permits audit, fork, air-gapped deployment, and building a competing product.',
   },
@@ -53,7 +53,7 @@ const ARTEFACTS = [
   },
   {
     title: 'Source code for the agent',
-    body: 'The orchestrator, planner, prompt templates, tool registry, response policy, and rubric — the components that reason over incident data — are in this repo under MIT. They can be diffed, patched, and shipped as a fork.',
+    body: 'The orchestrator, planner, prompt templates, tool registry, response policy, and rubric — the components that reason over incident data — are in this repo under AGPL-3.0. They can be diffed, patched, and shipped as a fork.',
   },
 ] as const;
 
@@ -88,7 +88,7 @@ const CONTRASTS: readonly Contrast[] = [
       'Agent runs on the buyer infrastructure. Incident data, by default, does not leave the buyer network.',
       'Every prompt, response, tool call, and decision is written to the Investigation Ledger and replayable per case.',
       'Substrate behaviour is gated in CI on every PR targeting main / develop. The dataset, harness, rubric, and historical numbers are in the repo and reproducible. The benchmark page is explicit about which metrics measure the substrate and which would need an online LLM-as-judge run to be called agent accuracy.',
-      'MIT, no CLA. Forks are permanent.',
+      'AGPL-3.0, no CLA. Forks are permanent.',
     ],
     accent: true,
   },
@@ -100,8 +100,8 @@ const NON_REGULATED_REASONS = [
     body: 'If a hosted LLM provider changes a model and detection behaviour shifts, the operator decides whether to ship the change. With a closed agent, that decision is made by the vendor.',
   },
   {
-    title: 'License is permanent',
-    body: 'MIT means a deployed version stays available indefinitely. No relicensing event, no new tier gating existing features, no community-edition deprecation. Pinning a commit gives operational independence.',
+      title: 'License is copyleft',
+      body: 'AGPL-3.0 means a deployed version stays available indefinitely, and anyone who runs a modified AiSOC as a service owes their users those modifications. Releases published under MIT stay under MIT — the change is not retroactive. No new tier gating existing features, no community-edition deprecation. Pinning a commit gives operational independence.',
   },
   {
     title: 'Plugins are source code',
@@ -118,7 +118,7 @@ export default function WhyOpenSourcePage() {
         <div className="mx-auto max-w-3xl">
           <div className="mb-3 flex items-center gap-2">
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/20 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
-              MIT-licensed
+              AGPL-3.0-licensed
             </span>
             <span className="text-xs text-gray-500">~7 min read</span>
           </div>
@@ -126,7 +126,7 @@ export default function WhyOpenSourcePage() {
             Why AiSOC is open source.
           </h1>
           <p className="mt-5 text-lg leading-relaxed text-gray-400">
-            AiSOC is MIT-licensed and self-hostable. The agent loop, prompt
+            AiSOC is AGPL-3.0-licensed and self-hostable. The agent loop, prompt
             templates, and eval harness are in this repo. This page describes
             what that posture means in practice — for buyers in regulated
             industries and for everyone else — and is explicit about the
@@ -157,7 +157,7 @@ export default function WhyOpenSourcePage() {
           <p>
             AiSOC takes the opposite approach: the agent is in the repo, the
             substrate eval is a CI gate, data stays in the buyer network by
-            default, and the MIT licence is permanent.
+            default, and the AGPL-3.0 licence is permanent.
           </p>
         </div>
       </section>
@@ -299,8 +299,8 @@ export default function WhyOpenSourcePage() {
             What the licence does and does not allow
           </h2>
           <p>
-            Open source is overloaded as a term. AiSOC ships under MIT with no
-            CLA, and the project commitment is to keep the core under MIT.
+            Open source is overloaded as a term. AiSOC ships under AGPL-3.0 with no
+            CLA, and the project commitment is to keep the core under AGPL-3.0.
             What that means in practice:
           </p>
           <ul className="space-y-3">
@@ -345,7 +345,7 @@ export default function WhyOpenSourcePage() {
           </h2>
           <p className="mt-3 max-w-3xl text-sm text-gray-400">
             The compliance story is the most legible reason to choose an
-            auditable, MIT-licensed agent, but the same structural properties
+            auditable, AGPL-3.0-licensed agent, but the same structural properties
             apply to teams that are not in a regulated industry.
           </p>
           <div className="mt-8 grid gap-4 md:grid-cols-3">
@@ -421,19 +421,23 @@ export default function WhyOpenSourcePage() {
             Verify it directly
           </h2>
           <p className="mx-auto mt-3 max-w-2xl text-sm text-gray-400">
-            Three artefacts, each reproducible in under a minute: a
-            pre-seeded investigation with the ledger visible, the eval
-            harness on a local machine, and the agent source on GitHub.
-            None require a signup.
+            Three artefacts, each reproducible on your own machine: a
+            seeded demo stack with the ledger visible, the eval harness,
+            and the agent source on GitHub. None require a signup.
           </p>
           <div className="mt-6 flex flex-wrap justify-center gap-3">
+            {/* This button pointed at a hosted case deep-link whose host now
+                redirects every path to the repository front page, so the
+                "pre-seeded investigation" promise broke. The quickstart is
+                the live path to the same artefact: `make demo` seeds the
+                investigation this card describes. */}
             <a
-              href="https://tryaisoc.com/cases/INC-RT-001?tab=ledger"
+              href="https://beenuar.github.io/AiSOC/docs/quickstart"
               target="_blank"
               rel="noreferrer"
               className="inline-flex items-center gap-2 rounded-md bg-brand-500 px-4 py-2 text-sm font-semibold text-white transition hover:bg-brand-400"
             >
-              Open the demo
+              Run the demo locally
               <svg
                 viewBox="0 0 20 20"
                 className="h-3.5 w-3.5"

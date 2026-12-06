@@ -16,6 +16,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { NavigationTestProvider } from '@/test/NavigationTestProvider';
 
 // ──────────────────────────────────────────────────────────────────────────────
 // SWR mock — keyed cache so we can return per-call data
@@ -173,7 +174,8 @@ async function renderDeploymentTab(options: {
     swrErrors.delete(CRED_KEY);
   }
 
-  render(<SettingsView />);
+  window.history.replaceState(null, '', '/settings');
+  render(<SettingsView />, { wrapper: NavigationTestProvider });
 
   // Navigate to the Deployment & AI tab
   const deploymentTab = await screen.findByRole('button', {
@@ -296,7 +298,7 @@ describe('WS-H2 — BYOKCard: edit/create form', () => {
     const apiKeyInput = await screen.findByLabelText(/api key/i);
     await userEvent.type(apiKeyInput, 'sk-test-key-123');
 
-    const modelInput = screen.getByPlaceholderText('provider default');
+    const modelInput = screen.getByRole('textbox', { name: /^model\b/i });
     await userEvent.type(modelInput, 'gpt-4o');
 
     const saveBtn = screen.getByRole('button', { name: /save credential/i });
@@ -313,6 +315,38 @@ describe('WS-H2 — BYOKCard: edit/create form', () => {
       ),
     );
     expect(mockToastSuccess).toHaveBeenCalledWith('BYOK credential saved.');
+  });
+
+  it('distinguishes provider defaults from endpoint-defined model names', async () => {
+    await renderDeploymentTab({ credential: null });
+    await userEvent.click(
+      await screen.findByRole('button', { name: /configure byok/i }),
+    );
+
+    const providerSelect = screen.getByRole('combobox', { name: /provider/i });
+    const defaultHint = /leave blank for the selected provider default/i;
+    const endpointHint =
+      /enter the model served by this endpoint.*deployment name.*gateway alias/i;
+
+    for (const provider of ['anthropic', 'openai']) {
+      await userEvent.selectOptions(providerSelect, provider);
+      expect(screen.getByRole('textbox', { name: /^model\b/i })).toBeInTheDocument();
+      expect(screen.getByText(defaultHint)).toBeInTheDocument();
+      expect(screen.queryByText(endpointHint)).not.toBeInTheDocument();
+    }
+
+    for (const provider of [
+      'azure-openai',
+      'local-ollama',
+      'local-vllm',
+      'local-litellm',
+      'custom',
+    ]) {
+      await userEvent.selectOptions(providerSelect, provider);
+      expect(screen.getByRole('textbox', { name: /^model\b/i })).toBeInTheDocument();
+      expect(screen.getByText(endpointHint)).toBeInTheDocument();
+      expect(screen.queryByText(defaultHint)).not.toBeInTheDocument();
+    }
   });
 
   it('shows inline validation error when openai API key is missing', async () => {
@@ -496,24 +530,89 @@ describe('BYOKCard: model discovery for the custom provider', () => {
     await userEvent.type(screen.getByLabelText(/api key/i), 'typed-key');
   }
 
-  it('is offered for the custom provider only', async () => {
+  it('is offered for every family that publishes a list', async () => {
+    // Was `custom` only. The transport reads an OpenAI-shaped catalogue from
+    // whatever base it is given, so restricting the button meant an operator
+    // on a hosted key hand-typed a model id the endpoint could have named.
     await renderDeploymentTab({ credential: null });
     await userEvent.click(
       await screen.findByRole('button', { name: /configure byok/i }),
     );
 
-    expect(
-      screen.queryByRole('button', { name: /list models from endpoint/i }),
-    ).not.toBeInTheDocument();
+    for (const provider of [
+      'openai',
+      'anthropic',
+      'local-ollama',
+      'local-vllm',
+      'local-litellm',
+      'custom',
+    ]) {
+      await userEvent.selectOptions(
+        screen.getByRole('combobox', { name: /provider/i }),
+        provider,
+      );
+      expect(
+        screen.getByRole('button', { name: /list models from endpoint/i }),
+      ).toBeInTheDocument();
+    }
+  });
 
+  // Each reason is unique to its family; the remedies are not, because the
+  // field hints mention the same settings. Asserting the reason is present
+  // and the other two are absent is the property that matters.
+  const NOT_LISTABLE: Record<string, RegExp> = {
+    'azure-openai': /azure addresses the/i,
+    'google-vertex': /model garden/i,
+    'aws-bedrock': /control plane/i,
+  };
+
+  it.each(Object.keys(NOT_LISTABLE))(
+    'gives %s its own reason for not being listable, not another vendor\'s',
+    async (provider) => {
+      // All three share a code path -- none publishes a catalogue this console
+      // can read -- and for a while they shared a paragraph too, so Vertex and
+      // Bedrock operators were told about Azure deployment names.
+      await renderDeploymentTab({ credential: null });
+      await userEvent.click(await screen.findByRole('button', { name: /configure byok/i }));
+      await userEvent.selectOptions(screen.getByRole('combobox', { name: /provider/i }), provider);
+
+      expect(
+        screen.queryByRole('button', { name: /list models from endpoint/i }),
+      ).not.toBeInTheDocument();
+      expect(screen.getByText(NOT_LISTABLE[provider])).toBeInTheDocument();
+      for (const [other, pattern] of Object.entries(NOT_LISTABLE)) {
+        if (other !== provider) expect(screen.queryByText(pattern)).not.toBeInTheDocument();
+      }
+    },
+  );
+
+  it('does not show one family\'s guidance on another', async () => {
+    await renderDeploymentTab({ credential: null });
+    await userEvent.click(await screen.findByRole('button', { name: /configure byok/i }));
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: /provider/i }), 'google-vertex');
+
+    expect(screen.queryByText(/azure addresses the/i)).not.toBeInTheDocument();
+  });
+
+  it('tells Azure users to enter a deployment name instead of offering a lookup', async () => {
+    // Azure's data plane lists models; a request needs the deployment name
+    // the tenant chose. A button there would promise a lookup that cannot
+    // answer, and an empty selector reads as a fetch that broke.
+    await renderDeploymentTab({ credential: null });
+    await userEvent.click(
+      await screen.findByRole('button', { name: /configure byok/i }),
+    );
     await userEvent.selectOptions(
       screen.getByRole('combobox', { name: /provider/i }),
-      'custom',
+      'azure-openai',
     );
 
     expect(
-      screen.getByRole('button', { name: /list models from endpoint/i }),
-    ).toBeInTheDocument();
+      screen.queryByRole('button', { name: /list models from endpoint/i }),
+    ).not.toBeInTheDocument();
+    // The Model field's own hint also says "deployment name", so match the
+    // Azure-specific guidance by the part only it carries.
+    expect(screen.getByText(/which is not always the model id/i)).toBeInTheDocument();
   });
 
   it('lists what the server returned and saves the chosen id', async () => {
@@ -534,6 +633,9 @@ describe('BYOKCard: model discovery for the custom provider', () => {
     expect(mockDiscoverLlmModels).toHaveBeenCalledWith({
       base_url: 'https://gw.example.com/v1',
       api_key: 'typed-key',
+      // The family rides along so the server can answer `not_discoverable`
+      // without dialling anything.
+      provider: 'custom',
     });
     const picker = await screen.findByRole('combobox', {
       name: /discovered chat models/i,
@@ -547,7 +649,7 @@ describe('BYOKCard: model discovery for the custom provider', () => {
     );
 
     await userEvent.selectOptions(picker, 'acme/chat-small');
-    expect(screen.getByPlaceholderText('provider default')).toHaveValue(
+    expect(screen.getByRole('textbox', { name: /^model\b/i })).toHaveValue(
       'acme/chat-small',
     );
 
@@ -588,7 +690,7 @@ describe('BYOKCard: model discovery for the custom provider', () => {
     ).not.toBeInTheDocument();
 
     await userEvent.type(
-      screen.getByPlaceholderText('provider default'),
+      screen.getByRole('textbox', { name: /^model\b/i }),
       'hand-typed-model',
     );
     await userEvent.click(

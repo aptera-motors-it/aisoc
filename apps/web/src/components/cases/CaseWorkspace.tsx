@@ -28,6 +28,7 @@ import {
   apiFetch,
   type AttackChainTimeline,
   type AttackChainWindow,
+  type IncidentTimeline,
   type Case,
   type CaseAttackPath,
   casesApi,
@@ -38,29 +39,39 @@ import {
   graphApi,
   realtimeApi,
 } from "@/lib/api";
+import {
+  orderChainChronologically,
+  seedRelativeLabel,
+} from "@/lib/attackChainChronology";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { ErrorState } from "@/components/ui/ErrorState";
 import { EmptyState } from "@/components/ui/EmptyState";
+import { IncidentTimelineView } from "./IncidentTimeline";
 import { InvestigationLedger } from "./InvestigationLedger";
 import { WarRoomPanel } from "./WarRoomPanel";
+import { RelatedCasesPanel } from "./RelatedCasesPanel";
 import { ContextualActions } from "@/components/copilot/ContextualActions";
 import { canUseDemoData } from "@/lib/demoFallback";
+import { useUrlTab } from "@/hooks/useUrlTab";
 
 type WorkspaceTab =
-  "overview" | "investigation" | "attack-path" | "attack-chain" | "ledger" | "report";
+  | "overview"
+  | "investigation"
+  | "attack-path"
+  | "attack-chain"
+  | "incident-timeline"
+  | "ledger"
+  | "report";
 
 const VALID_TABS: readonly WorkspaceTab[] = [
   "overview",
   "investigation",
   "attack-path",
   "attack-chain",
+  "incident-timeline",
   "ledger",
   "report",
 ];
-
-function isWorkspaceTab(value: string | null): value is WorkspaceTab {
-  return value !== null && (VALID_TABS as readonly string[]).includes(value);
-}
 
 // ─── Demo case ────────────────────────────────────────────────────────────────
 
@@ -304,16 +315,7 @@ function TaskRow({ task, onChangeStatus }: TaskRowProps) {
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 export function CaseWorkspace({ caseId }: { caseId: string }) {
-  // Honor `?tab=…` so the hosted demo deeplink
-  // (`/cases/INC-RT-001?tab=ledger`) lands visitors directly on the live
-  // agent decision feed for the LockBit 3.0 ransomware showcase. Falls back
-  // to the overview when the param is missing or unrecognized.
-  const searchParams = useSearchParams();
-  const initialTab: WorkspaceTab = useMemo(() => {
-    const t = searchParams?.get("tab") ?? null;
-    return isWorkspaceTab(t) ? t : "overview";
-  }, [searchParams]);
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialTab);
+  const [activeTab, setActiveTab] = useUrlTab(VALID_TABS, "overview");
   const { data, error, isLoading, mutate } = useSWR<Case>(
     ["case", caseId],
     () => casesApi.get(caseId),
@@ -570,7 +572,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
       setInvestigating(false);
       toast.error(`Investigation could not start: ${message}`);
     }
-  }, [caseRecord, caseId, investigating, stopPolling, connectWs]);
+  }, [caseRecord, caseId, investigating, stopPolling, connectWs, setActiveTab]);
 
   // ─── Local mutations (optimistic) ──────────────────────────────────────────
 
@@ -639,6 +641,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
   const addComment = async () => {
     const trimmed = newComment.trim();
     if (!caseRecord || !trimmed) return;
+    const previousTimeline = caseRecord.timeline ?? [];
     const optimistic: CaseTimelineEvent = {
       id: `tl-tmp-${Date.now()}`,
       type: "comment",
@@ -648,21 +651,34 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
       actor: "you",
     };
     void mutate(
-      { ...caseRecord, timeline: [...(caseRecord.timeline ?? []), optimistic] },
+      { ...caseRecord, timeline: [...previousTimeline, optimistic] },
       { revalidate: false }
     );
     setNewComment("");
     try {
       await casesApi.addComment(caseRecord.id, trimmed);
       toast.success("Comment added");
-    } catch {
-      toast("Saved locally (writes disabled in demo)");
+    } catch (e: unknown) {
+      if (canUseDemoData()) {
+        // The hosted demo has no write path; the local entry is the product.
+        toast("Saved locally (writes disabled in demo)");
+        return;
+      }
+      // The optimistic entry has to come back off. This branch used to show
+      // the demo copy on every deployment, so a 422 read as "saved" and the
+      // note silently vanished on the next reload (#1932). Restore the
+      // composer so the analyst's text is not lost either.
+      void mutate({ ...caseRecord, timeline: previousTimeline }, { revalidate: false });
+      setNewComment(trimmed);
+      const message = e instanceof Error ? e.message : "the case service rejected the write";
+      toast.error(`Comment not saved — ${message}`);
     }
   };
 
   const addTask = async () => {
     const trimmed = newTask.trim();
     if (!caseRecord || !trimmed) return;
+    const previousTasks = caseRecord.tasks ?? [];
     const optimistic: CaseTask = {
       id: `task-tmp-${Date.now()}`,
       title: trimmed,
@@ -670,15 +686,52 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
       createdAt: new Date().toISOString(),
     };
     void mutate(
-      { ...caseRecord, tasks: [...(caseRecord.tasks ?? []), optimistic] },
+      { ...caseRecord, tasks: [...previousTasks, optimistic] },
       { revalidate: false }
     );
     setNewTask("");
     try {
       await casesApi.addTask(caseRecord.id, optimistic);
       toast.success("Task added");
-    } catch {
-      toast("Saved locally (writes disabled in demo)");
+    } catch (e: unknown) {
+      if (canUseDemoData()) {
+        toast("Saved locally (writes disabled in demo)");
+        return;
+      }
+      // Same rollback contract as addComment: a failed write must not keep
+      // rendering as a saved task on a real deployment (#1932).
+      void mutate({ ...caseRecord, tasks: previousTasks }, { revalidate: false });
+      setNewTask(trimmed);
+      const message = e instanceof Error ? e.message : "the case service rejected the write";
+      toast.error(`Task not saved — ${message}`);
+    }
+  };
+
+  // Resolution is server-persisted (PATCH /cases/{id} `resolution`). A null
+  // draft means "not edited since load/save", so the textarea shows the
+  // stored value and the Save button only lights up on a real change — the
+  // panel used to be a bare `defaultValue` textarea with no save path at
+  // all, so whatever the analyst typed was lost on reload (#1932).
+  const [resolutionDraft, setResolutionDraft] = useState<string | null>(null);
+  const [resolutionSaving, setResolutionSaving] = useState(false);
+
+  const saveResolution = async () => {
+    if (!caseRecord || resolutionDraft === null || resolutionSaving) return;
+    setResolutionSaving(true);
+    try {
+      await casesApi.update(caseRecord.id, { resolution: resolutionDraft });
+      void mutate({ ...caseRecord, resolution: resolutionDraft }, { revalidate: false });
+      setResolutionDraft(null);
+      toast.success("Resolution saved");
+    } catch (e: unknown) {
+      if (canUseDemoData()) {
+        toast("Saved locally (writes disabled in demo)");
+      } else {
+        const message = e instanceof Error ? e.message : "the case service rejected the write";
+        toast.error(`Resolution not saved — ${message}`);
+      }
+    } finally {
+      setResolutionSaving(false);
     }
   };
 
@@ -899,6 +952,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
           <button
             key={tab}
             onClick={() => setActiveTab(tab)}
+            aria-current={activeTab === tab ? "page" : undefined}
             className={clsx(
               "relative px-3 py-2 font-medium capitalize transition-colors",
               activeTab === tab ? "text-emerald-300" : "text-slate-500 hover:text-slate-300"
@@ -925,6 +979,16 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
                   title="Reconstructed attack graph from the Attack-Path Investigation Agent"
                 >
                   graph
+                </span>
+              </span>
+            ) : tab === "incident-timeline" ? (
+              <span className="inline-flex items-center gap-1">
+                Timeline
+                <span
+                  className="rounded bg-sky-500/15 px-1 py-0.5 text-[8px] font-bold uppercase tracking-wider text-sky-300 ring-1 ring-sky-500/30"
+                  title="Every linked alert at its own event time, with the raw events behind it"
+                >
+                  chronology
                 </span>
               </span>
             ) : tab === "attack-chain" ? (
@@ -965,6 +1029,13 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
 
       {/* Attack-chain tab — ranked temporal timeline of related alerts */}
       {activeTab === "attack-chain" && <AttackChainPanel caseId={caseRecord.id || caseId} />}
+
+      {/* Incident timeline — the case's alerts and the events behind them,
+          in the order they actually happened. Distinct from the attack-chain
+          tab above, which ranks related alerts by relevance to a seed. */}
+      {activeTab === "incident-timeline" && (
+        <IncidentTimelinePanel caseId={caseRecord.id || caseId} />
+      )}
 
       {/* Ledger tab — persistent, replayable agent decision log */}
       {activeTab === "ledger" && (
@@ -1019,6 +1090,8 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
               it is an action on the case, not a facet of it. */}
           <WarRoomPanel caseId={caseId} />
 
+          {!useFallback && <RelatedCasesPanel caseId={caseId} />}
+
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
             {/* Left: Linked alerts + IOCs */}
             {/* Two <aside> landmarks sit side by side here. Unnamed they
@@ -1036,7 +1109,7 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
                     {(caseRecord.alertIds ?? []).map((id) => (
                       <li key={id}>
                         <Link
-                          href={`/alerts?focus=${encodeURIComponent(id)}`}
+                          href={`/alerts/${encodeURIComponent(id)}`}
                           className="flex items-center justify-between rounded-md border border-slate-800/80 bg-slate-900/40 px-2.5 py-1.5 text-xs text-slate-300 transition-colors hover:border-slate-700 hover:bg-slate-800/40"
                         >
                           <span className="font-mono">{id}</span>
@@ -1149,12 +1222,24 @@ export function CaseWorkspace({ caseId }: { caseId: string }) {
               </Panel>
 
               <Panel title="Resolution">
-                <textarea
-                  defaultValue={caseRecord.resolution ?? ""}
-                  rows={5}
-                  placeholder="Final summary, root cause, remediation…"
-                  className="w-full resize-none rounded-md border border-slate-700/70 bg-slate-900/40 px-2 py-1.5 text-xs text-slate-100 placeholder-slate-600 focus:border-emerald-500/40 focus:outline-none"
-                />
+                <div className="space-y-2">
+                  <textarea
+                    value={resolutionDraft ?? caseRecord.resolution ?? ""}
+                    onChange={(e) => setResolutionDraft(e.target.value)}
+                    rows={5}
+                    placeholder="Final summary, root cause, remediation…"
+                    className="w-full resize-none rounded-md border border-slate-700/70 bg-slate-900/40 px-2 py-1.5 text-xs text-slate-100 placeholder-slate-600 focus:border-emerald-500/40 focus:outline-none"
+                  />
+                  <div className="flex items-center justify-end">
+                    <button
+                      onClick={() => void saveResolution()}
+                      disabled={resolutionDraft === null || resolutionSaving}
+                      className="rounded-md bg-emerald-500 px-2.5 py-1.5 text-xs font-semibold text-emerald-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
+                    >
+                      {resolutionSaving ? "Saving…" : "Save resolution"}
+                    </button>
+                  </div>
+                </div>
               </Panel>
             </aside>
           </div>
@@ -1735,28 +1820,37 @@ function AttackChainPanel({ caseId }: { caseId: string }) {
         </div>
       </div>
 
-      {/* Vertical timeline. Steps are already sorted by event_time on the
-          backend (oldest → newest); we render in that order so the analyst
-          reads the chain the same way the campaign actually unfolded. */}
+      {/* Vertical timeline. The API ranks these links by relevance and
+          truncates to the most relevant — that chooses *which* alerts are
+          here. Reading order is ours, so we sort oldest-first and label
+          each link with its signed distance from the seed. The seed itself
+          is never one of these rows: the backend scores every *non-seed*
+          candidate, which is why row 0 must not be labelled "seed". */}
+      <p className="mb-3 text-xs text-slate-500">
+        Ranked by relevance to the seed alert, read oldest-first. Deltas are
+        measured from the seed
+        {data.seedEventTime ? (
+          <>
+            {" "}
+            at{" "}
+            <span className="font-mono text-slate-400">
+              {new Date(data.seedEventTime).toLocaleString()}
+            </span>
+          </>
+        ) : null}
+        , which is not itself a step below.
+      </p>
       <ol className="relative space-y-3 border-l border-slate-800/60 pl-5">
-        {data.chain.map((link, index) => {
+        {orderChainChronologically(data.chain).map((link) => {
           const sevClass = severityChipClass(link.severity);
-          const isFirst = index === 0;
-          const dtMinutes = Math.round(link.dtSeconds / 60);
-          const dtLabel = isFirst
-            ? "seed"
-            : dtMinutes <= 0
-              ? `+${Math.max(1, Math.round(link.dtSeconds))}s`
-              : dtMinutes < 60
-                ? `+${dtMinutes}m`
-                : `+${(dtMinutes / 60).toFixed(1)}h`;
+          const dtLabel = seedRelativeLabel(link, data.seedEventTime);
           return (
             <li key={link.alertId} className="relative">
               {/* Dot anchored to the spine */}
               <span
                 className={clsx(
                   "absolute -left-[26px] top-2 inline-block h-2.5 w-2.5 rounded-full ring-2 ring-slate-950",
-                  isFirst ? "bg-rose-400" : "bg-slate-500"
+                  "bg-slate-500"
                 )}
               />
               <div className="rounded-xl border border-slate-800/80 bg-slate-900/40 p-4">
@@ -1771,11 +1865,6 @@ function AttackChainPanel({ caseId }: { caseId: string }) {
                       >
                         {link.severity}
                       </span>
-                      {isFirst && (
-                        <span className="inline-flex items-center rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-rose-300 ring-1 ring-rose-500/30">
-                          seed
-                        </span>
-                      )}
                       {link.connectorType && (
                         <span className="inline-flex items-center rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-400 ring-1 ring-slate-700/60">
                           {link.connectorType}
@@ -1783,7 +1872,7 @@ function AttackChainPanel({ caseId }: { caseId: string }) {
                       )}
                       <span
                         className="text-[10px] font-mono text-slate-500"
-                        title="time since previous link"
+                        title="offset from the seed alert, not from the row above"
                       >
                         Δt {dtLabel}
                       </span>
@@ -2156,4 +2245,52 @@ function Panel({
       <div className="p-3">{children}</div>
     </div>
   );
+}
+
+/**
+ * The incident timeline tab.
+ *
+ * Fetches once per case and hands the payload straight to the view, which
+ * owns every honest state in it. There is deliberately no window selector
+ * here: the attack-chain tab ranks *related* alerts inside a window, while
+ * this one shows the alerts the case actually links, and narrowing that by
+ * time would hide evidence an analyst explicitly attached.
+ */
+function IncidentTimelinePanel({ caseId }: { caseId: string }) {
+  const hasCaseId = Boolean(caseId);
+  const { data, error, isLoading } = useSWR<IncidentTimeline>(
+    hasCaseId ? ["case:incident-timeline", caseId] : null,
+    () => casesApi.getIncidentTimeline(caseId),
+    { revalidateOnFocus: false, shouldRetryOnError: false }
+  );
+
+  if (!hasCaseId || isLoading) {
+    return (
+      <div className="space-y-3">
+        <Skeleton className="h-5 w-48" />
+        <Skeleton className="h-24 w-full" />
+        <Skeleton className="h-24 w-full" />
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <ErrorState
+        title="Failed to load the incident timeline"
+        error={error}
+      />
+    );
+  }
+
+  if (!data) {
+    return (
+      <EmptyState
+        title="No timeline yet"
+        description="This case has no chronology to show."
+      />
+    );
+  }
+
+  return <IncidentTimelineView data={data} />;
 }

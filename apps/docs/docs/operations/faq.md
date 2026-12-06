@@ -28,7 +28,7 @@ First, **the agent is auditable**. Every prompt, response, tool call, evidence c
 
 Second, **the substrate is gated by a public, reproducible eval harness on every PR**. Most "AI SIEMs" claim accuracy without a way to verify it. We publish the dataset, the suites, the gates, and run them in CI on every commit. See [Benchmark](../benchmark).
 
-Third, **everything is open source under MIT**. Self-host it, fork it, audit the code, embed it in an air-gapped network. There is no rug-pull because the only license is permissive.
+Third, **everything is open source under AGPL-3.0**. Self-host it, fork it, audit the code, embed it in an air-gapped network. There is no rug-pull because the only license is permissive.
 
 ### Is AiSOC a SIEM, a SOAR, or an XDR?
 
@@ -61,7 +61,7 @@ Yes. The air-gap deployment pre-stages every container image, every dependency, 
 
 ### What does it cost to run?
 
-The AiSOC code is free (MIT). Real costs are:
+The AiSOC code is free (AGPL-3.0). Real costs are:
 
 | Component | Driver |
 |---|---|
@@ -139,11 +139,11 @@ It's also what makes the analyst-override feedback loop work — a verdict overr
 
 Three tiers:
 
-1. **Native rules** — 877 rules authored for AiSOC in our Sigma-shaped YAML, 833 of them executable. Tagged `tier: stable`.
-2. **Imported rules** — 6,113 rules from SigmaHQ, Splunk Security Content, Chronicle and MITRE CAR, each carrying provenance and an upstream link. Tagged `tier: imported`. 1,770 of them execute: the Sigma compiler translates rules into the matcher's own language, while Splunk SPL, Chronicle YARA-L and MITRE CAR pseudocode have no evaluator in this repository and are kept for provenance and coverage mapping.
+1. **Native rules** — 1,269 rules authored for AiSOC in our Sigma-shaped YAML, 1,172 of them executable. Tagged `tier: stable`.
+2. **Imported rules** — 6,113 rules from SigmaHQ, Splunk Security Content, Chronicle and MITRE CAR, each carrying provenance and an upstream link. Tagged `tier: imported`. 1,830 of them execute: the Sigma compiler translates rules into the matcher's own language, while Splunk SPL, Chronicle YARA-L and MITRE CAR pseudocode have no evaluator in this repository and are kept for provenance and coverage mapping.
 3. **Community contributions** — rules submitted via PR or installed from the marketplace. Tagged by author and license.
 
-**2,966 of the 7,407 execute, and that is the number to quote for coverage.** A rule counts as executable only after a vendor-shaped event was replayed through its real connector and the real engine and the rule was watched to fire — it is a claim that the rule is *reachable*, not that it detects an attack. See [Detection Coverage](../detections/coverage.md) and the [truth table](https://github.com/beenuar/AiSOC/blob/main/docs/detections/truth-table.md).
+**3,026 of the 7,408 execute, and that is the number to quote for coverage.** A rule counts as executable only after a vendor-shaped event was replayed through its real connector and the real engine and the rule was watched to fire — it is a claim that the rule is *reachable*, not that it detects an attack. See [Detection Coverage](../detections/coverage.md) and the [truth table](https://github.com/beenuar/AiSOC/blob/main/docs/detections/truth-table.md).
 
 Everything executable runs on the same engine: native YAML over OpenSearch + ClickHouse plus YARA, KQL, EQL, and SPL via federated search.
 
@@ -251,7 +251,7 @@ Yes. We treat ITSM as a *projection* of AiSOC, not the source of truth — the a
 
 ### Is AiSOC really free?
 
-The agent and the platform are MIT-licensed. There are no enterprise-edition feature flags. Hosted OAuth (planned) and a managed Cloud offering may have a paid tier in future, but the self-host package will continue to be free under MIT.
+The agent and the platform are AGPL-3.0-licensed. There are no enterprise-edition feature flags. Hosted OAuth (planned) and a managed Cloud offering may have a paid tier in future, but the self-host package will continue to be free under AGPL-3.0.
 
 ### Who maintains it?
 

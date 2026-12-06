@@ -25,10 +25,12 @@ from app.llm.prompt_registry import prompt_text
 from app.prompt_serialization import summarize_structure_for_llm
 
 from .bundle_prompt import format_bundle_prompt_append
+from .evidence_context import describe_alert_observations, select_alert_observations
 from .limits import max_completion_tokens
 from .prompt_sanitizer import (
     sanitize_iterable_of_strings,
     sanitize_text,
+    wrap_untrusted,
 )
 from .state import ForensicFindings, InvestigatorState, StepKind
 from .tools import sha256_of
@@ -57,16 +59,26 @@ async def _llm_forensic(state: InvestigatorState) -> dict[str, Any]:
     # The original alert payload is the ONLY primary evidence this agent
     # has; it used to be absent from the prompt entirely, which is how a
     # run on an empty payload produced a confident fictional timeline.
+    observations, omitted = select_alert_observations(state.raw_alert or {})
+    observation_block = ""
+    if observations:
+        table = describe_alert_observations(observations, omitted)
+        observation_block = (
+            "Linked alert observations (UTC | alert ID | source | severity):\n"
+            + wrap_untrusted(table, label="linked_alert_observations")
+            + "\n\n"
+        )
     raw_alert_blob = summarize_structure_for_llm(
         dict(state.raw_alert or {}),
         label="raw_alert",
-        max_lines=80,
+        max_lines=80 - len(observation_block.splitlines()),
         max_depth=3,
     )
     evidence_available = bool((state.raw_alert or {}).get("alerts") or (state.enrichment_cache or {}))
 
     prompt = (
         f"Alert summary:\n{safe_summary}\n\n"
+        f"{observation_block}"
         f"Original alert data:\n{raw_alert_blob}\n\n"
         f"Recon findings:\n{safe_recon}\n"
         f"MITRE techniques: {safe_mitre}\n\n"
@@ -118,6 +130,38 @@ async def _llm_forensic(state: InvestigatorState) -> dict[str, Any]:
         cost_usd = call_record.cost_usd if call_record is not None else None
         cost_source = call_record.cost_source if call_record is not None else "unpriced"
         resolved_model = call_record.resolved_model if call_record is not None else None
+        # Truncation gate (12-Nov live incident): a forensic reply cut at
+        # max_tokens still parses as JSON and used to flow into the report
+        # verbatim — a truncated run on fra-hq-soc-01 fabricated a
+        # kernel-rootkit narrative about our own SOC host. A reply that ran
+        # to the ceiling is an INCOMPLETE investigation, not a result; do
+        # not let it become confident fiction downstream.
+        finish_reason = (getattr(response, "response_metadata", None) or {}).get("finish_reason")
+        if finish_reason == "length":
+            logger.warning(
+                "forensic output truncated at max_tokens; suppressing narrative",
+                case_id=state.case_id,
+                completion_tokens=(getattr(response, "usage_metadata", None) or {}).get("output_tokens"),
+            )
+            state.log(
+                StepKind.ERROR,
+                "ForensicAgent",
+                "output truncated at max_tokens (finish_reason=length); narrative suppressed, run marked inconclusive",
+            )
+            return {
+                "timeline": [],
+                "artefacts": [],
+                "root_cause_hypothesis": (
+                    "INCONCLUSIVE - forensic output was truncated at the token ceiling; partial output is not admissible as findings."
+                ),
+                "blast_radius": "Unknown — truncated run, manual review required.",
+                "confidence": 0.1,
+                "summary": (
+                    "Automated forensic analysis incomplete: the model hit its "
+                    "completion token limit before producing a full report. "
+                    "Manual review required."
+                ),
+            }
         state.log_llm_response(
             agent="ForensicAgent",
             response=content if isinstance(content, str) else str(content),
@@ -129,9 +173,16 @@ async def _llm_forensic(state: InvestigatorState) -> dict[str, Any]:
             cost_source=cost_source,
             resolved_model=resolved_model,
         )
-        json_match = re.search(r"\{[\s\S]*\}", content)
+        # Non-greedy-first candidate then strict parse: the greedy span used
+        # to glue rambling prose between two JSON objects into one matchable
+        # blob, laundering a runaway reply into structured findings.
+        content_str = content if isinstance(content, str) else ""
+        json_match = re.search(r"\{.*?\}\s*$", content_str.strip(), re.DOTALL)
         if json_match:
-            return json.loads(json_match.group())
+            try:
+                return json.loads(json_match.group())
+            except json.JSONDecodeError as exc:
+                logger.warning("forensic output JSON unparseable; deferring to manual", error=str(exc))
     except Exception as exc:  # noqa: BLE001
         logger.warning("forensic llm failed", error=str(exc))
         state.log(

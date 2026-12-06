@@ -50,6 +50,11 @@ func main() {
 		VirusTotalAPIKey:       cfg.VirusTotalAPIKey,
 		AbuseIPDBAPIKey:        cfg.AbuseIPDBAPIKey,
 		GreyNoiseAPIKey:        cfg.GreyNoiseAPIKey,
+		ShodanAPIKey:           cfg.ShodanAPIKey,
+		IPInfoAPIKey:           cfg.IPInfoAPIKey,
+		IP2LocationAPIKey:      cfg.IP2LocationAPIKey,
+		VPNDetectionAPIKey:     cfg.VPNDetectionAPIKey,
+		URLScanAPIKey:          cfg.URLScanAPIKey,
 		CybleAPIKey:            cfg.CybleAPIKey,
 		CybleBaseURL:           cfg.CybleBaseURL,
 		RecordedFutureAPIKey:   cfg.RecordedFutureAPIKey,
@@ -65,16 +70,21 @@ func main() {
 		Intel471APIKey:         cfg.Intel471APIKey,
 		DomainToolsUsername:    cfg.DomainToolsUsername,
 		DomainToolsAPIKey:      cfg.DomainToolsAPIKey,
-		RiskIQUsername:         cfg.RiskIQUsername,
-		RiskIQAPIKey:           cfg.RiskIQAPIKey,
 		CrowdstrikeIntelID:     cfg.CrowdstrikeIntelID,
 		CrowdstrikeIntelSecret: cfg.CrowdstrikeIntelSecret,
+		ThreatIntelURL:         cfg.ThreatIntelURL,
+		ServiceToken:           cfg.ServiceToken,
 	})
 
 	log.Info().
 		Bool("virustotal", cfg.VirusTotalAPIKey != "").
 		Bool("abuseipdb", cfg.AbuseIPDBAPIKey != "").
 		Bool("greynoise", cfg.GreyNoiseAPIKey != "").
+		Bool("shodan", cfg.ShodanAPIKey != "").
+		Bool("ipinfo", cfg.IPInfoAPIKey != "").
+		Bool("ip2location", cfg.IP2LocationAPIKey != "").
+		Bool("vpndetection", cfg.VPNDetectionAPIKey != "").
+		Bool("urlscan", cfg.URLScanAPIKey != "").
 		Bool("cyble", cfg.CybleAPIKey != "").
 		Bool("recorded_future", cfg.RecordedFutureAPIKey != "").
 		Bool("mandiant", cfg.MandiantAPIKey != "" && cfg.MandiantAPISecret != "").
@@ -83,9 +93,15 @@ func main() {
 		Bool("flashpoint", cfg.FlashpointAPIKey != "").
 		Bool("intel471", cfg.Intel471APIKey != "").
 		Bool("domaintools", cfg.DomainToolsAPIKey != "").
-		Bool("riskiq", cfg.RiskIQAPIKey != "").
 		Bool("crowdstrike_intel", cfg.CrowdstrikeIntelID != "" && cfg.CrowdstrikeIntelSecret != "").
+		Bool("threatintel_feed_lookup", cfg.ThreatIntelURL != "" && cfg.ServiceToken != "").
 		Msg("Threat intelligence providers configured")
+
+	// A provider removed because its vendor API stopped answering must say so
+	// rather than ignore credentials an operator is still carrying.
+	for _, notice := range config.RetiredProviderNotices() {
+		log.Warn().Msg(notice)
+	}
 
 	// Initialize handler and server
 	// Depth plan wave 2, item 8.3. RATE_LIMIT_RPS and RATE_LIMIT_BURST were

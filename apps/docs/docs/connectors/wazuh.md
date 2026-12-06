@@ -44,7 +44,8 @@ separately under [agent capabilities](/docs/concepts/capabilities).
 ## Prerequisites
 
 - A reachable **Wazuh indexer** (default `https://wazuh.example.com:9200`).
-- A read-only **indexer user** with permission to search `wazuh-alerts-*`.
+- A read-only **indexer user** with permission to search `wazuh-alerts-*` and
+  the cluster permission `cluster:monitor/health` for **Test connection**.
   See the Wazuh docs for [creating indexer roles and users](https://documentation.wazuh.com/current/user-manual/user-administration/rbac.html).
 - Optional: the CA chain for the indexer's TLS certificate.
 
@@ -52,14 +53,27 @@ separately under [agent capabilities](/docs/concepts/capabilities).
 
 ### 1. Create a read-only indexer user
 
-In the Wazuh dashboard, go to **Security → Roles** and create a role with:
+In the Wazuh dashboard, go to **Indexer management → Security → Roles** and
+create a role with:
 
 - Index permissions on `wazuh-alerts-*`: `read`, `search`, `indices:data/read/search*`.
-- No cluster-level permissions.
+- **Cluster permissions**: `cluster:monitor/health`.
 
-Then **Security → Internal users** → create a user (e.g. `aisoc-reader`)
-and map it to that role. Save the password — you will paste it into the AiSOC
-connector form.
+AiSOC's **Test connection** calls `GET /_cluster/health`, which requires
+[`cluster:monitor/health`](https://docs.opensearch.org/2.19/api-reference/cluster-api/cluster-health/#required-permissions).
+Index read permissions alone do not authorize this probe: a user without the
+health permission can receive HTTP 403 even with valid credentials and access
+to the alert indices.
+
+If you start from [Wazuh's read-only user guide](https://documentation.wazuh.com/current/user-manual/user-administration/rbac.html#creating-and-setting-a-wazuh-read-only-user),
+also add `cluster:monitor/health` to the mapped indexer role. The default
+`cluster_composite_ops_ro` action group used in that guide does **not** include
+cluster health monitoring; see the [OpenSearch action group definitions](https://docs.opensearch.org/2.19/security/access-control/default-action-groups/#cluster-level).
+
+Then **Indexer management → Security → Internal users** → create a user
+(e.g. `aisoc-reader`). Open the role's **Mapped users → Manage mapping** and
+add that user. Save the password — you will paste it into the AiSOC connector
+form.
 
 Reusing the built-in `admin` or `kibanaserver` accounts works for a lab but
 must not be used in production.
@@ -74,6 +88,8 @@ must not be used in production.
    - `min_rule_level`: default `7` keeps low-signal noise out of the lake; set lower for full audit coverage.
    - `verify_tls`: leave **enabled** in production; install the CA chain rather than disabling.
 3. **Test connection** — calls `GET /_cluster/health` against the indexer.
+   A successful probe confirms access to that endpoint; it does not verify
+   search permissions on the configured alert indices.
 4. **Save**.
 
 ## Polling details
@@ -84,6 +100,28 @@ must not be used in production.
 - Up to 1000 hits per poll. Tune `min_rule_level` if you find yourself getting
   truncated; for very noisy environments the right answer is usually a higher
   threshold rather than a larger page size.
+
+## Repeated alerts
+
+Each Wazuh alert document has its own event identity: `external_id` uses the
+indexer document `_id`, while `rule_id` keeps the detection rule number.
+Fusion can fold several documents with the same alert fingerprint into one
+AiSOC alert. Each new document increments its occurrence count, including a
+repeat received after the Redis deduplication and correlation windows expire.
+Replaying the same document keeps the count unchanged while its event ID is
+still retained in the bounded occurrence window.
+
+`first_seen` and `last_seen` describe the event-time range of those occurrences.
+The alert's original `event_time` and `created_at` stay unchanged. Changing the
+Redis windows controls caching and incident grouping; it does not repair event
+identity or recover previously missed occurrences.
+
+Older connector versions used the rule number as `external_id`, so distinct
+documents from one rule could share an event ID and leave the count stuck at
+two. Updating the connector and fusion service lets future documents update
+the existing alert. Historical counts cannot be reconstructed from that
+collapsed rollup alone; they require reconciliation with the original source
+documents. This fix does not backfill them automatically.
 
 ## Severity mapping
 
@@ -107,6 +145,22 @@ detection rules can still pivot on the exact Wazuh value when they need to.
 password against the **indexer** dashboard (not the Wazuh manager UI — they are
 separate user stores by default).
 
+**HTTP 403 on `GET /_cluster/health`** — if the indexer response contains
+`no permissions for [cluster:monitor/health]`, add `cluster:monitor/health`
+under **Cluster permissions** on the indexer role mapped to the connector user,
+then retry **Test connection**. The connector currently reports both HTTP 401
+and HTTP 403 as `authentication failed; check username/password`, so this
+message can indicate a missing permission rather than an incorrect password.
+
+To inspect the HTTP status and response body, use the same indexer URL and
+username as the connector, with the indexer's trusted CA certificate. This
+command prompts for the password:
+
+```bash
+curl --include --cacert /path/to/root-ca.pem --user aisoc-reader \
+  'https://wazuh.example.com:9200/_cluster/health'
+```
+
 **`network error` on Test connection** — verify the URL points at port 9200, not
 55000 (manager) or 5601 (dashboard). The manager API uses JWT, not basic auth,
 and will reject the connector's requests.
@@ -118,6 +172,35 @@ override `index_pattern` to match.
 **TLS handshake errors** — set `verify_tls: false` only when you are deliberately
 running a self-signed lab cluster. In production, install the root CA so the
 connector trusts the indexer's certificate.
+
+## Backfill after a source-side outage
+
+The alert stream resumes from a **durable cursor**, not from the clock. The
+poll window opens at the last event ingest accepted, so when the indexer runs
+behind the manager — a full disk, a flood-stage watermark blocking filebeat,
+an index rotation hiccup — the connector's successful-but-empty polls hold
+the window's left edge in place. When the backlog drains (carrying its
+original timestamps, hours inside windows that were already polled), the next
+poll requests the whole gap and reads it to the end; rows the overlap re-reads
+are dropped by the cursor before they are re-submitted.
+
+Two bounds to know:
+
+- **Lookback cap.** One poll widens at most 7 days past the cursor
+  (`connector.checkpoint.lookback_capped` is logged at warning when the cap
+  binds). A source behind for longer loses what is older, deliberately —
+  an unbounded backlog query is its own outage.
+- **Manual backfill.** The cursor lives at `connector_config.checkpoint` on
+  the connector instance. To re-read a window deliberately — the operator
+  action asked for in issue #1860 — patch `checkpoint.time` back to where the
+  re-read should start (`PATCH /api/v1/connectors/{id}` merges config keys,
+  so send only `{"connector_config": {"checkpoint": {"time": "...", "id": ""}}}`).
+  The next poll opens there; duplicates are collapsed by fusion's
+  deduplication downstream.
+
+The vulnerability stream (`vuln_mode: inventory`) deliberately stays on the
+clock window: one connector instance persists one cursor, and its CVE
+findings are reconciled state that re-converges on later polls.
 
 ## Related
 

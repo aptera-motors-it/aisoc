@@ -27,14 +27,17 @@ in production this stays on by default.
 
 from __future__ import annotations
 
+import json
 import os
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from langchain_core.messages import AIMessage
 
 from app.core.cost_telemetry import record_llm_call
+from app.llm.cloud_auth import resolve_request_headers
+from app.llm.credential_transport import auth_headers
 from app.llm.response_cache import ResponseCache
 
 # Wave 1 — content-addressed response cache in the LLM hot path. Identical
@@ -169,12 +172,14 @@ def _cap_prompt_bytes(messages: list[Any]) -> list[Any]:
     return out
 
 
-async def safe_ainvoke(llm: Any, messages: Iterable[Any], **kwargs: Any) -> Any:
+async def safe_ainvoke(llm: Any, messages: Iterable[Any], *, cache_response: bool = True, **kwargs: Any) -> Any:
     """Validate ``messages`` against the contract, then call ``llm.ainvoke``.
 
     All callsites in ``services/agents`` MUST route through this function
     (or :func:`safe_astream` for streaming) so the contract is uniformly
     enforced. Raises :class:`LLMContractViolation` on contract breach.
+    Callers that validate provider metadata (such as the finish reason) must
+    bypass the text-only cache with ``cache_response=False``.
     """
     materialised = list(messages)
     LLMInputContract.validate(materialised)
@@ -183,7 +188,11 @@ async def safe_ainvoke(llm: Any, messages: Iterable[Any], **kwargs: Any) -> Any:
     model = _model_name(llm)
     prompt, user_input = _cache_parts(materialised)
     # Only cache plain calls (no per-call kwargs like temperature overrides).
-    use_cache = _RESPONSE_CACHE_ENABLED and bool(model) and bool(user_input) and not kwargs
+    # A bound tool call includes structured tool_calls, not just content. The
+    # text cache cannot replay it, and a fresh console lookup must not become
+    # a cached prose answer with no read behind it.
+    bound_tools = (getattr(llm, "kwargs", None) or {}).get("tools")
+    use_cache = cache_response and _RESPONSE_CACHE_ENABLED and bool(model) and bool(user_input) and not kwargs and not bound_tools
     if use_cache:
         cached = _RESPONSE_CACHE.lookup(model=model, prompt=prompt, user_input=user_input)
         if cached is not None:
@@ -275,6 +284,8 @@ async def safe_chat_completions_request(
     messages: Iterable[Any],
     url: str = DEFAULT_OPENAI_CHAT_COMPLETIONS_URL,
     timeout: float = 30.0,
+    provider: str = "openai",
+    credential_settings: Mapping[str, Any] | None = None,
     extra_headers: dict[str, str] | None = None,
     **extra_body: Any,
 ) -> dict[str, Any]:
@@ -305,17 +316,32 @@ async def safe_chat_completions_request(
     except ImportError as exc:  # pragma: no cover - httpx is a hard dep
         raise RuntimeError("httpx is required for safe_chat_completions_request") from exc
 
-    headers: dict[str, str] = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    if extra_headers:
-        headers.update(extra_headers)
-
     body: dict[str, Any] = {"model": model, "messages": materialised}
     body.update(extra_body)
 
+    # Serialised here rather than handed to httpx as `json=`, because one
+    # family signs these exact bytes. A signature over a body that is then
+    # re-serialised differently is invalid, and AWS's rejection does not say
+    # that is why. Every family sends the same bytes, so there is one thing
+    # to reason about rather than two paths.
+    raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
+
+    # The family decides how its credential is carried, in one place shared
+    # with the API service, so no call site has to remember that Azure names
+    # the header differently or that Vertex needs a token exchange first.
+    resolved = await resolve_request_headers(
+        provider=provider,
+        api_key=api_key,
+        url=url,
+        body=raw,
+        default_headers=auth_headers(provider, api_key),
+        settings=credential_settings,
+    )
+    headers: dict[str, str] = {**resolved, "Content-Type": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
+
     async with httpx.AsyncClient(timeout=timeout) as client:
-        resp = await client.post(url, headers=headers, json=body)
+        resp = await client.post(url, headers=headers, content=raw)
         resp.raise_for_status()
         return resp.json()

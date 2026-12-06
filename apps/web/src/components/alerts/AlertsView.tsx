@@ -1,19 +1,34 @@
 'use client';
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useContext, useEffect, useMemo, useRef, type KeyboardEvent } from 'react';
 import useSWR, { useSWRConfig } from 'swr';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
+// Read the router as an *optional* context rather than useRouter(): the
+// jsdom suites mount this view under NavigationTestProvider, which supplies
+// the search-params context but no app router, and useRouter() throws an
+// invariant there. Same shared-runtime module family the test provider
+// itself imports; absent a router we fall back to a full navigation, which
+// is what a real browser does anyway.
+import { AppRouterContext } from 'next/dist/shared/lib/app-router-context.shared-runtime';
+import { motion } from 'framer-motion';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { BulkTriageBar } from './BulkTriageBar';
 import { alertsApi, type Alert, type AlertFacets, type AlertFilters, type ConfidenceLabel } from '@/lib/api';
 import { clsx } from 'clsx';
 import { formatDistanceToNow } from 'date-fns';
+import { rowEnter, severityPulse, useConsoleVariants } from '@/lib/motion';
+import { MotionList, useListEntranceSettled } from '@/components/motion/Motion';
+import { ALERTS_VIEW_MODE_EVENT } from '@/components/layout/CommandPalette';
 import { EntityRiskQueue } from './EntityRiskQueue';
+import { EntityAlertFilter } from './EntityAlertFilter';
 import { InvestigationRail } from './InvestigationRail';
 import { EmptyState, EmptyStateIcons } from '@/components/ui/EmptyState';
 import { ErrorState } from '@/components/ui/ErrorState';
 import { SavedViewsBar } from '@/components/saved-views/SavedViewsBar';
 import { useLocale } from '@/components/i18n/LocaleProvider';
 import { demoFallback } from '@/lib/demoFallback';
+import { mergeAlertFiltersFromUrl, readAlertDrilldown } from '@/lib/alertDrilldown';
 
 // Wave 1 of the AiSOC v6 capability roadmap. The "entities" tab renders the
 // rolled-up Risk-Based Alerting queue — alerts contribute time-decayed risk
@@ -169,9 +184,48 @@ function severityLabel(severity: string, t: (key: string) => string): string | n
   }
 }
 
-function SeverityDot({ severity }: { severity: string }) {
+/**
+ * Command-glow severity dot (UI program Phase 1). Static glow always; a
+ * one-shot pulse (framer scale/opacity beat + CSS arrival ring) only when
+ * the row is new to this queue since the last refresh or its severity
+ * changed — tracked by the grid, so an untouched row never strobes.
+ * Reduced motion: the framer pulse collapses to an opacity blink via
+ * useConsoleVariants and the CSS ring is killed in globals.css.
+ */
+const SEVERITY_DOT_GLOW: Record<string, string> = {
+  critical: 'shadow-glow-critical-sm',
+  high: 'shadow-glow-high-sm',
+  medium: 'shadow-glow-medium-sm',
+  low: 'shadow-glow-low-sm',
+  info: '',
+};
+
+function SeverityDot({ severity, pulse = false }: { severity: string; pulse?: boolean }) {
   const cfg = SEVERITY_CONFIG[severity as keyof typeof SEVERITY_CONFIG] || SEVERITY_CONFIG.info;
-  return <span className={clsx('w-2 h-2 rounded-full shrink-0', cfg.dot)} />;
+  const variants = useConsoleVariants(severityPulse);
+  return (
+    <span className="relative inline-flex shrink-0">
+      {pulse && (
+        <span
+          aria-hidden="true"
+          className={clsx(
+            'animate-severity-arrival absolute inline-flex h-full w-full rounded-full',
+            cfg.dot,
+          )}
+        />
+      )}
+      <motion.span
+        variants={variants}
+        initial="idle"
+        animate={pulse ? 'pulse' : 'idle'}
+        className={clsx(
+          'relative h-2 w-2 rounded-full',
+          cfg.dot,
+          SEVERITY_DOT_GLOW[severity] ?? '',
+        )}
+      />
+    </span>
+  );
 }
 
 function SeverityBadge({ severity }: { severity: string }) {
@@ -185,10 +239,17 @@ function SeverityBadge({ severity }: { severity: string }) {
 }
 
 function StatusBadge({ status }: { status: string }) {
-  const cfg = STATUS_CONFIG[status as keyof typeof STATUS_CONFIG] || STATUS_CONFIG.new;
+  const cfg = STATUS_CONFIG[status as keyof typeof STATUS_CONFIG];
+  // The operations disposition breakdown includes worker/vendor statuses not
+  // represented by the quick-filter buttons. Never label these as "New":
+  // the actual server status is what the operator clicked to inspect.
+  const label = cfg?.label ?? status.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
   return (
-    <span className={clsx('text-xs px-2 py-0.5 rounded border', cfg.color)}>
-      {cfg.label}
+    <span className={clsx(
+      'text-xs px-2 py-0.5 rounded border',
+      cfg?.color ?? 'text-gray-300 bg-gray-500/10 border-gray-600/20',
+    )}>
+      {label}
     </span>
   );
 }
@@ -196,10 +257,14 @@ function StatusBadge({ status }: { status: string }) {
 function FiltersBar({
   filters,
   onChange,
+  onEntityDraftEdit,
+  entityFormRevision,
   total,
 }: {
   filters: AlertFilters;
   onChange: (f: AlertFilters) => void;
+  onEntityDraftEdit: () => void;
+  entityFormRevision: number;
   total: number;
 }) {
   const severities = ['all', 'critical', 'high', 'medium', 'low', 'info'] as const;
@@ -240,7 +305,43 @@ function FiltersBar({
           </button>
         ))}
       </div>
+      {filters.unresolvedOnly && (
+        <button
+          type="button"
+          aria-label="Remove unresolved-only filter"
+          onClick={() => onChange({ ...filters, unresolvedOnly: undefined, page: 1 })}
+          className="rounded border border-blue-500/30 bg-blue-500/10 px-2 py-1 text-xs text-blue-300 hover:bg-blue-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-400"
+        >
+          Unresolved only ×
+        </button>
+      )}
+      {filters.createdWithinHours && (
+        <button
+          type="button"
+          aria-label="Remove created-within-hours filter"
+          onClick={() => onChange({ ...filters, createdWithinHours: undefined, page: 1 })}
+          className="rounded border border-blue-500/30 bg-blue-500/10 px-2 py-1 text-xs text-blue-300 hover:bg-blue-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-400"
+        >
+          Created in last {filters.createdWithinHours}h ×
+        </button>
+      )}
+      {filters.status && !statuses.includes(filters.status as typeof statuses[number]) && (
+        <button
+          type="button"
+          aria-label="Remove status filter"
+          onClick={() => onChange({ ...filters, status: undefined, page: 1 })}
+          className="rounded border border-gray-600/60 px-2 py-1 text-xs text-gray-300 hover:bg-gray-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-400"
+        >
+          Status: {filters.status.replace(/_/g, ' ')} ×
+        </button>
+      )}
       <span className="ml-auto text-xs text-gray-600">{total} total</span>
+      <EntityAlertFilter
+        key={JSON.stringify([filters.entityType, filters.entityValue, entityFormRevision])}
+        filters={filters}
+        onChange={onChange}
+        onDraftEdit={onEntityDraftEdit}
+      />
     </div>
   );
 }
@@ -251,23 +352,40 @@ function FiltersBar({
 // "open in new tab" muscle memory. The row gets a left-border highlight
 // when selected so the analyst can see at a glance which alert the rail is
 // describing.
-function AlertRow({
+//
+// UI program Phase 1: the row is a motion(Link) — first mount cascades with
+// the shared rowEnter stagger (once per list, via MotionList), and the
+// severity dot pulses when the grid marked this row as newly arrived or
+// severity-changed since the previous refresh.
+const MotionAlertLink = motion.create(Link);
+
+export function AlertRow({
   alert,
+  index,
   selected,
   onSelect,
   checked,
   onToggleChecked,
+  justChanged,
 }: {
   alert: Alert;
+  index: number;
   selected: boolean;
   onSelect: (id: string) => void;
   checked: boolean;
   onToggleChecked: (id: string) => void;
+  justChanged: boolean;
 }) {
   const { t } = useLocale();
+  const variants = useConsoleVariants(rowEnter);
+  const settled = useListEntranceSettled();
   return (
-    <Link
+    <MotionAlertLink
       href={`/alerts/${alert.id}`}
+      variants={variants}
+      custom={index}
+      initial={settled ? false : 'hidden'}
+      animate="visible"
       onClick={(e) => {
         // Modifier or middle-click → keep the native Link behaviour so
         // analysts can open the alert in a new tab/window. Only a plain
@@ -302,7 +420,7 @@ function AlertRow({
         className="accent-blue-500 shrink-0"
       />
 
-      <SeverityDot severity={alert.severity} />
+      <SeverityDot severity={alert.severity} pulse={justChanged} />
 
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2">
@@ -336,33 +454,77 @@ function AlertRow({
           {formatDistanceToNow(new Date(alert.createdAt), { addSuffix: true })}
         </span>
       </div>
-    </Link>
+    </MotionAlertLink>
   );
 }
 
 // ─── Main View ────────────────────────────────────────────────────────────────
 
-export function AlertsView() {
+export function AlertsView({
+  initialFilters,
+  initialViewMode = 'entities',
+}: {
+  initialFilters?: Partial<AlertFilters>;
+  initialViewMode?: ViewMode;
+} = {}) {
   // `sort: 'priority'` because the API defaults to reverse-chronological for
   // its SDK clients, and in a console that is the wrong default: a noisy
   // low-severity source emitting faster than an analyst pages pushes a
   // critical off page one and keeps it there.
-  const [filters, setFilters] = useState<AlertFilters>({
+  const searchParams = useSearchParams();
+  const searchKey = searchParams?.toString() ?? '';
+  const drilldown = useMemo(() => {
+    if (searchKey === '') return undefined;
+    return readAlertDrilldown(new URLSearchParams(searchKey));
+  }, [searchKey]);
+  const [localFilters, setFilters] = useState<AlertFilters>({
     page: 1,
     pageSize: 25,
     sort: 'priority',
+    ...initialFilters,
   });
+  // History can restore cached server props after filters are cleared. The
+  // live query string owns drilldown filters, page, page size, search, and
+  // disposition. Sort and saved-view fields that are not in the query stay local.
+  const filters: AlertFilters = useMemo(
+    () => mergeAlertFiltersFromUrl(localFilters, drilldown),
+    [drilldown, localFilters],
+  );
   // Default to the entity-centric queue — that's the whole point of Wave 1's
   // RBA work. Analysts can flip back to the raw alert grid for legacy
   // workflows or when triaging a specific alert ID.
-  const [viewMode, setViewMode] = useState<ViewMode>('entities');
+  const [viewChoice, setViewChoice] = useState<{ searchKey: string; mode: ViewMode }>();
+  // A same-route entity link changes the URL without remounting this view.
+  // A tab choice applies until navigation changes the query string.
+  const viewMode = viewChoice?.searchKey === searchKey
+    ? viewChoice.mode
+    : drilldown?.viewMode ?? initialViewMode;
+  // Native history writes update the address immediately, but the App
+  // Router's useSearchParams snapshot can lag behind this filter state.
+  // Once a filter is applied locally, a late saved default must not win.
+  const [filtersChangedLocally, setFiltersChangedLocally] = useState(false);
+  const autoApplyDefault = !filtersChangedLocally && (drilldown?.viewMode ?? initialViewMode) !== 'alerts';
   const { t } = useLocale();
+
+  // Palette-driven tab flips (UI program Phase 1): the command palette's
+  // "On this page" group dispatches this event; it has exactly the same
+  // effect as clicking the Entities/Alerts tab.
+  useEffect(() => {
+    function onPaletteViewMode(event: Event) {
+      const mode = (event as CustomEvent<{ mode?: ViewMode }>).detail?.mode;
+      if (mode === 'entities' || mode === 'alerts') {
+        setViewChoice({ searchKey, mode });
+      }
+    }
+    window.addEventListener(ALERTS_VIEW_MODE_EVENT, onPaletteViewMode);
+    return () => window.removeEventListener(ALERTS_VIEW_MODE_EVENT, onPaletteViewMode);
+  }, [searchKey]);
 
   const { data, error, isLoading } = useSWR(
     ['alerts', filters],
     () => alertsApi.list(filters),
     {
-      fallbackData: demoFallback({
+      fallbackData: filters.entityValue ? undefined : demoFallback({
         alerts: MOCK_ALERTS,
         total: MOCK_ALERTS.length,
         page: 1,
@@ -378,7 +540,37 @@ export function AlertsView() {
   );
 
   const handleFilterChange = useCallback((newFilters: AlertFilters) => {
+    setFiltersChangedLocally(true);
     setFilters(newFilters);
+
+    const url = new URL(window.location.href);
+    const params = {
+      view: 'alerts',
+      page: newFilters.page && newFilters.page > 1 ? newFilters.page : undefined,
+      pageSize:
+        newFilters.pageSize && newFilters.pageSize !== 25 ? newFilters.pageSize : undefined,
+      severity: newFilters.severity || undefined,
+      status: newFilters.status || undefined,
+      disposition: newFilters.disposition || undefined,
+      search: newFilters.search || undefined,
+      entity_type: newFilters.entityType || undefined,
+      entity_value: newFilters.entityValue || undefined,
+      unresolved_only: newFilters.unresolvedOnly ? 'true' : undefined,
+      created_within_hours: newFilters.createdWithinHours?.toString(),
+    };
+    for (const [name, value] of Object.entries(params)) {
+      if (value === undefined) url.searchParams.delete(name);
+      else url.searchParams.set(name, String(value));
+    }
+    // The reader also accepts the API spelling `page_size`. Left in place, it
+    // would bring back the old size on the next read, since an omitted
+    // `pageSize` (the default 25) falls through to it.
+    url.searchParams.delete('page_size');
+
+    // Keep a reload on the same queue, including when its final chip is
+    // removed. Native history preserves local sort/pagination and unrelated
+    // query parameters without a server navigation remounting this view.
+    window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
   }, []);
 
   const alerts = data?.alerts || [];
@@ -412,7 +604,7 @@ export function AlertsView() {
               type="button"
               role="tab"
               aria-selected={viewMode === 'entities'}
-              onClick={() => setViewMode('entities')}
+              onClick={() => setViewChoice({ searchKey, mode: 'entities' })}
               className={clsx(
                 'text-xs px-3 py-1.5 rounded-md transition-colors',
                 viewMode === 'entities'
@@ -426,7 +618,7 @@ export function AlertsView() {
               type="button"
               role="tab"
               aria-selected={viewMode === 'alerts'}
-              onClick={() => setViewMode('alerts')}
+              onClick={() => setViewChoice({ searchKey, mode: 'alerts' })}
               className={clsx(
                 'text-xs px-3 py-1.5 rounded-md transition-colors',
                 viewMode === 'alerts'
@@ -453,13 +645,14 @@ export function AlertsView() {
       </div>
 
       {viewMode === 'entities' ? (
-        <EntityRiskQueue />
+        <EntityRiskQueue onViewAlerts={() => setViewChoice({ searchKey, mode: 'alerts' })} />
       ) : (
         <AlertsTable
           alerts={alerts}
           total={total}
           facets={facets}
           filters={filters}
+          autoApplyDefault={autoApplyDefault}
           isLoading={isLoading}
           error={error}
           onFilterChange={handleFilterChange}
@@ -476,6 +669,7 @@ function AlertsTable({
   total,
   facets,
   filters,
+  autoApplyDefault,
   isLoading,
   error,
   onFilterChange,
@@ -484,6 +678,7 @@ function AlertsTable({
   total: number;
   facets?: AlertFacets;
   filters: AlertFilters;
+  autoApplyDefault: boolean;
   isLoading: boolean;
   error: unknown;
   onFilterChange: (f: AlertFilters) => void;
@@ -492,21 +687,35 @@ function AlertsTable({
   // because the rail is only rendered inside the "alerts" view mode.
   // Switching to the entities tab unmounts this state cleanly, which is
   // what we want — the rail is alert-scoped, not entity-scoped.
-  const [selectedAlertId, setSelectedAlertId] = useState<string | null>(null);
+  const entityScope = JSON.stringify([filters.entityType, filters.entityValue]);
+  const [selected, setSelected] = useState<{ scope: string; id: string | null }>({ scope: entityScope, id: null });
+  if (selected.scope !== entityScope) setSelected({ scope: entityScope, id: null });
+  const selectedAlertId = selected.scope === entityScope ? selected.id : null;
+  const setSelectedAlertId = (id: string | null) => setSelected({ scope: entityScope, id });
   // Depth 9.3 — bulk selection, separate from the rail's single selection.
   // A Set rather than an array so toggling is O(1) and the "select all on
   // this page" header checkbox does not have to scan.
-  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
+  const [checked, setChecked] = useState<{ scope: string; ids: Set<string> }>({ scope: entityScope, ids: new Set() });
+  // Clear the stored selection as well as hiding it, so removing the filter
+  // cannot revive actions on alerts selected under the previous entity.
+  if (checked.scope !== entityScope) setChecked({ scope: entityScope, ids: new Set() });
+  const checkedIds = checked.scope === entityScope ? checked.ids : new Set<string>();
+  const setCheckedIds = (ids: Set<string>) => setChecked({ scope: entityScope, ids });
+  // Preserve the highlight after a default writes its own URL. Until it has
+  // actually loaded, applied filters or an entity draft must take precedence.
+  const [defaultLoaded, setDefaultLoaded] = useState(false);
+  const [entityDraftEdited, setEntityDraftEdited] = useState(false);
+  const [entityFormRevision, setEntityFormRevision] = useState(0);
   const { mutate } = useSWRConfig();
 
   const toggleChecked = useCallback((id: string) => {
-    setCheckedIds((previous) => {
-      const next = new Set(previous);
+    setChecked((previous) => {
+      const next = new Set(previous.scope === entityScope ? previous.ids : []);
       if (next.has(id)) next.delete(id);
       else next.add(id);
-      return next;
+      return { scope: entityScope, ids: next };
     });
-  }, []);
+  }, [entityScope]);
 
   return (
     <div className="space-y-4">
@@ -538,16 +747,28 @@ function AlertsTable({
       <SavedViewsBar<AlertFilters>
         viewType="alerts"
         filters={filters}
-        onApply={(applied) =>
+        autoApplyDefault={defaultLoaded || (autoApplyDefault && !entityDraftEdited)}
+        onDefaultLoaded={() => setDefaultLoaded(true)}
+        onApply={(applied) => {
+          // Preset selection replaces an unsaved draft even if the applied
+          // entity pair happens to be unchanged. A late automatic default
+          // cannot enter this path once the analyst starts editing.
+          setEntityFormRevision((revision) => revision + 1);
           onFilterChange({
             ...applied,
             page: 1,
             pageSize: filters.pageSize ?? 25,
-          })
-        }
+          });
+        }}
       />
 
-      <FiltersBar filters={filters} onChange={onFilterChange} total={total} />
+      <FiltersBar
+        filters={filters}
+        onChange={onFilterChange}
+        onEntityDraftEdit={() => setEntityDraftEdited(true)}
+        entityFormRevision={entityFormRevision}
+        total={total}
+      />
 
       <BulkTriageBar
         selectedIds={[...checkedIds]}
@@ -601,6 +822,17 @@ function AlertsTable({
 
 // ─── Queue grid (split out from AlertsTable so the two-pane shell stays lean) ─
 
+/**
+ * Rows below this count render plainly; above it the queue virtualizes.
+ * The 25/50 page sizes (and every jsdom test) take the plain path — the
+ * win virtualization buys is the 100/200-row pages, where mounting two
+ * hundred two-line rows is measurable jank on triage hardware.
+ */
+const VIRTUALIZE_AT = 60;
+
+/** Estimated two-line row height; the virtualizer re-measures real rows. */
+const QUEUE_ROW_ESTIMATE_PX = 64;
+
 function AlertsTableGrid({
   alerts,
   isLoading,
@@ -618,18 +850,116 @@ function AlertsTableGrid({
   error: unknown;
   filters: AlertFilters;
   selectedAlertId: string | null;
-  onSelect: (id: string) => void;
+  onSelect: (id: string | null) => void;
   onFilterChange: (f: AlertFilters) => void;
   checkedIds: Set<string>;
   onToggleChecked: (id: string) => void;
   onSetChecked: (next: Set<string>) => void;
 }) {
   const { t } = useLocale();
+  const appRouter = useContext(AppRouterContext);
   const pageIds = alerts.map((a) => a.id);
   const allOnPageChecked = pageIds.length > 0 && pageIds.every((id) => checkedIds.has(id));
 
+  // ── Arrival / severity-change tracking (UI program Phase 1) ──────────────
+  // The dot pulses only for rows that are new to the queue since the last
+  // refresh, or whose severity moved. First load pulses nothing — a page of
+  // forty simultaneous pulses is noise, not signal.
+  const previousSeverityRef = useRef<Map<string, string> | null>(null);
+  const changedIds = useMemo(() => {
+    const previous = previousSeverityRef.current;
+    const next = new Map(alerts.map((alert) => [alert.id, alert.severity]));
+    const changed = new Set<string>();
+    if (previous) {
+      for (const alert of alerts) {
+        const was = previous.get(alert.id);
+        if (was === undefined || was !== alert.severity) changed.add(alert.id);
+      }
+    }
+    previousSeverityRef.current = next;
+    return changed;
+  }, [alerts]);
+
+  // ── Virtualization (UI program Phase 1) ──────────────────────────────────
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const virtualize = alerts.length >= VIRTUALIZE_AT;
+  const virtualizer = useVirtualizer({
+    count: alerts.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => QUEUE_ROW_ESTIMATE_PX,
+    overscan: 10,
+    enabled: virtualize,
+    initialRect: { width: 1200, height: 640 },
+  });
+
+  // ── Keyboard navigation (UI program Phase 1) ─────────────────────────────
+  // J/K (or arrows) walk the queue and the Investigation Rail follows the
+  // selection; Enter opens the selected alert's full detail; Escape clears
+  // the selection (closing the rail). Native behaviour inside links,
+  // buttons and the checkboxes is left alone.
+  const onQueueKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      const target = event.target as Element | null;
+      const inInteractive = Boolean(target?.closest('input, button'));
+      if (inInteractive) return;
+      const move = (delta: number) => {
+        if (alerts.length === 0) return;
+        const currentIndex = selectedAlertId
+          ? alerts.findIndex((alert) => alert.id === selectedAlertId)
+          : -1;
+        const nextIndex =
+          currentIndex === -1
+            ? delta > 0
+              ? 0
+              : alerts.length - 1
+            : Math.min(Math.max(currentIndex + delta, 0), alerts.length - 1);
+        onSelect(alerts[nextIndex].id);
+        if (virtualize) virtualizer.scrollToIndex(nextIndex, { align: 'auto' });
+      };
+      switch (event.key) {
+        case 'j':
+        case 'J':
+        case 'ArrowDown':
+          event.preventDefault();
+          move(1);
+          break;
+        case 'k':
+        case 'K':
+        case 'ArrowUp':
+          event.preventDefault();
+          move(-1);
+          break;
+        case 'Enter':
+          if (target?.closest('a')) return; // native link activation wins
+          if (selectedAlertId) {
+            event.preventDefault();
+            const href = `/alerts/${selectedAlertId}`;
+            if (appRouter) appRouter.push(href);
+            // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- only reachable with no app router mounted (jsdom), where a full navigation is the correct semantic.
+            else window.location.assign(href);
+          }
+          break;
+        case 'Escape':
+          if (selectedAlertId) {
+            event.preventDefault();
+            onSelect(null);
+          }
+          break;
+        default:
+          break;
+      }
+    },
+    [alerts, appRouter, onSelect, selectedAlertId, virtualize, virtualizer],
+  );
+
   return (
-    <div className="bg-gray-900/60 border border-gray-800/60 rounded-xl overflow-hidden">
+    <div
+      className="bg-gray-900/60 border border-gray-800/60 rounded-xl overflow-hidden focus-visible:ring-2 focus-visible:ring-blue-500/60 outline-none"
+      role="group"
+      aria-label="Alert queue. Press J or K to move the selection, Enter to open the selected alert, Escape to close the rail."
+      tabIndex={0}
+      onKeyDown={onQueueKeyDown}
+    >
       <div className="flex items-center gap-4 px-4 py-2 border-b border-gray-800/60 bg-gray-900/80">
         {/*
           Selects this page only, never "everything matching the filter".
@@ -686,14 +1016,16 @@ function AlertsTableGrid({
             filter-aware copy is the difference between an analyst thinking
             "the system is broken" and "I should clear my filters".
           */}
-          {filters.severity || filters.status ? (
+          {filters.severity || filters.status || filters.unresolvedOnly || filters.createdWithinHours || filters.entityValue ? (
             <EmptyState
               icon={EmptyStateIcons.search}
               title="No alerts match these filters"
-              description="Try clearing the severity or status filter to widen the search."
+              description={filters.entityValue
+                ? 'Try another entity value or clear the filters to widen the search.'
+                : 'Try clearing the severity, status, unresolved-only, or creation-time filters to widen the search.'}
               action={
                 <button
-                  onClick={() => onFilterChange({ page: 1, pageSize: filters.pageSize ?? 25 })}
+                  onClick={() => onFilterChange({ page: 1, pageSize: filters.pageSize ?? 25, sort: filters.sort })}
                   className="text-xs px-3 py-1.5 rounded-md border border-blue-500/40 bg-blue-500/10 text-blue-300 hover:bg-blue-500/20 transition-colors"
                 >
                   Clear filters
@@ -708,19 +1040,57 @@ function AlertsTableGrid({
             />
           )}
         </div>
+      ) : virtualize ? (
+        /* 100/200-row pages: a bounded scroll viewport with only the
+           visible window mounted. Entrances skip (MotionList's settled
+           contract) so scrolling never strobes. */
+        <MotionList>
+          <div
+            ref={scrollRef}
+            className="max-h-[640px] overflow-auto"
+            data-testid="alerts-virtual-viewport"
+          >
+            <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+              {virtualizer.getVirtualItems().map((item) => {
+                const alert = alerts[item.index];
+                return (
+                  <div
+                    key={alert.id}
+                    data-index={item.index}
+                    ref={virtualizer.measureElement}
+                    className="absolute left-0 top-0 w-full"
+                    style={{ transform: `translateY(${item.start}px)` }}
+                  >
+                    <AlertRow
+                      alert={alert}
+                      index={item.index}
+                      selected={selectedAlertId === alert.id}
+                      onSelect={onSelect}
+                      checked={checkedIds.has(alert.id)}
+                      onToggleChecked={onToggleChecked}
+                      justChanged={changedIds.has(alert.id)}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </MotionList>
       ) : (
-        <div>
-          {alerts.map((alert) => (
+        <MotionList>
+          {alerts.map((alert, index) => (
             <AlertRow
               key={alert.id}
               alert={alert}
+              index={index}
               selected={selectedAlertId === alert.id}
               onSelect={onSelect}
               checked={checkedIds.has(alert.id)}
               onToggleChecked={onToggleChecked}
+              justChanged={changedIds.has(alert.id)}
             />
           ))}
-        </div>
+        </MotionList>
       )}
     </div>
   );
@@ -748,6 +1118,16 @@ function AlertsPagination({
     <div className="flex items-center justify-between text-xs text-gray-500">
       <span>Showing {alerts.length} of {count}</span>
       <div className="flex items-center gap-1">
+        <select
+          aria-label="Page size"
+          value={filters.pageSize || 25}
+          onChange={(e) => onFilterChange({ ...filters, pageSize: Number(e.target.value), page: 1 })}
+          className="bg-gray-800 text-gray-200 rounded px-1.5 py-1 border border-gray-700"
+        >
+          {[25, 50, 100, 200].map((n) => (
+            <option key={n} value={n}>{n}/page</option>
+          ))}
+        </select>
         <button
           onClick={() => onFilterChange({ ...filters, page: Math.max(1, (filters.page || 1) - 1) })}
           disabled={(filters.page || 1) <= 1}

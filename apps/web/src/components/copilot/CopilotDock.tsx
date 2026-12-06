@@ -18,12 +18,13 @@ import Link from 'next/link';
 import { clsx } from 'clsx';
 import { motion, AnimatePresence } from 'framer-motion';
 import { copilotApi, type CopilotMessage } from '@/lib/api';
+import { presentCopilotResponse } from '@/lib/copilotReply';
 import { canUseDemoData } from '@/lib/demoFallback';
 
 const QUICK_PROMPTS = [
   'Summarize critical alerts in the last 24h.',
   'Investigate the host most at risk right now.',
-  'Which detection rules are noisiest this week?',
+  'Show high-severity alerts ingested in the last 24 hours.',
 ];
 
 /** What the dock says when the copilot could not be reached. */
@@ -128,7 +129,7 @@ export function CopilotDock() {
         context: { page: pathname },
       });
       setConversationId(res.conversationId);
-      setMessages((prev) => [...prev, res.reply]);
+      setMessages((prev) => [...prev, presentCopilotResponse(res)]);
       setOffline(false);
     } catch (err) {
       // The hosted demo has no LLM behind it and says so in the reply body.
@@ -181,7 +182,9 @@ export function CopilotDock() {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 24, scale: 0.98 }}
             transition={{ duration: 0.18 }}
-            className="fixed bottom-5 right-5 z-40 flex h-[32rem] w-[24rem] max-w-[calc(100vw-2.5rem)] flex-col overflow-hidden rounded-2xl border border-slate-800/80 bg-slate-900/95 shadow-2xl shadow-black/40 backdrop-blur"
+            // Command-glow Phase 1: the dock rides the shared glass tier
+            // (fill + blur + brand-tinted border from globals.css).
+            className="surface-glass fixed bottom-5 right-5 z-40 flex h-[32rem] w-[24rem] max-w-[calc(100vw-2.5rem)] flex-col overflow-hidden rounded-2xl border shadow-2xl shadow-black/40"
             role="dialog"
             aria-label="AI Copilot"
           >
@@ -226,8 +229,8 @@ export function CopilotDock() {
               {messages.length === 0 ? (
                 <div className="flex h-full flex-col justify-center">
                   <p className="px-1 text-xs text-slate-400">
-                    Ask anything about your environment. I have your alerts,
-                    cases, hosts, users, and detection rules.
+                    Ask about ingested alerts, cases, and observed entity risk.
+                    Reads use your permissions; unavailable data is reported explicitly.
                   </p>
                   <ul className="mt-3 space-y-1">
                     {QUICK_PROMPTS.map((p) => (

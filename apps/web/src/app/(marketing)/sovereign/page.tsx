@@ -127,8 +127,8 @@ const DEPLOYMENT_MODES: DeploymentMode[] = [
     llm: 'Cloud APIs (default) · BYO',
     residency: 'EU · US · India',
     controlsAligned: 'SOC 2 (in progress) · GDPR (target)',
-    artefact: 'tryaisoc.com',
-    artefactHref: 'mailto:hello@tryaisoc.com?subject=AiSOC%20managed%20waitlist',
+    artefact: 'Managed waitlist',
+    artefactHref: '/waitlist',
   },
 ];
 
@@ -220,7 +220,7 @@ export default function SovereignPage() {
             <span className="text-brand-300">Sovereign by default.</span>
           </h1>
           <p className="mt-5 max-w-2xl text-lg leading-relaxed text-gray-400">
-            Deploy the same MIT-licensed agent loop into an air-gapped network,
+            Deploy the same AGPL-3.0-licensed agent loop into an air-gapped network,
             an on-prem Kubernetes cluster, your VPC on any major cloud, or a
             sovereign-cloud region. Pick the LLM trust boundary that fits your
             policy — including a fully local one — and pin data residency to a
@@ -228,7 +228,9 @@ export default function SovereignPage() {
           </p>
           <div className="mt-8 flex flex-wrap gap-3">
             <a
-              href="mailto:hello@tryaisoc.com?subject=AiSOC%20sovereign%20deployment"
+              href="https://github.com/beenuar/AiSOC/discussions"
+              target="_blank"
+              rel="noreferrer"
               className="inline-flex items-center gap-2 rounded-md bg-brand-500 px-4 py-2 text-sm font-semibold text-white transition hover:bg-brand-400"
             >
               Talk to us about sovereign deployment
@@ -563,10 +565,12 @@ export default function SovereignPage() {
           </p>
           <div className="mt-6 flex flex-wrap justify-center gap-3">
             <a
-              href="mailto:hello@tryaisoc.com?subject=AiSOC%20sovereign%20deployment"
+              href="https://github.com/beenuar/AiSOC/discussions"
+              target="_blank"
+              rel="noreferrer"
               className="inline-flex items-center gap-2 rounded-md bg-brand-500 px-4 py-2 text-sm font-semibold text-white transition hover:bg-brand-400"
             >
-              Email hello@tryaisoc.com
+              Start a Discussions thread
             </a>
             <Link
               href="/customers"

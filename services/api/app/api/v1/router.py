@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from app.api.v1.endpoints import (
     access_conditions,
     access_review,
+    action_undo,
     admin_users,
     agent_tools,
     agents,
@@ -73,6 +74,7 @@ from app.api.v1.endpoints import (
     oauth,
     onboarding,
     oncall,
+    operating_model,
     outbound_webhooks,
     passkeys,
     phishing,
@@ -95,6 +97,7 @@ from app.api.v1.endpoints import (
     saved_views,
     scim_tokens,
     semantic_memory,
+    siem_content,
     sla,
     software_inventory,
     sso_connections,
@@ -109,6 +112,7 @@ from app.api.v1.endpoints import (
     triage_questions,
     usage,
     verification_policies,
+    vuln_intel,
     waitlist,
     war_rooms,
     workload_identities,
@@ -253,7 +257,14 @@ api_router.include_router(effective_permissions.router)
 # credential. `app/services/email_approval.py` had minted URLs pointing at
 # /v1/actions/email-decide, which no router served, so every approve and deny
 # button in a rendered email linked to a 404.
+#
+# Registered before the undo route so the literal /actions/email-decide
+# segment is matched ahead of /actions/{action_id}/... parameters.
 api_router.include_router(email_approval.router)
+
+# Reversal of a completed response action: resolves the tenant's stored
+# integration server-side and drives the actions service's governed rollback.
+api_router.include_router(action_undo.router)
 
 # Cost dashboard — WS-H1 (buyer-value plan).
 # Aggregates LLM spend / token volume from aisoc_run_costs joined with
@@ -264,6 +275,8 @@ api_router.include_router(costs.router)
 # Mobile responder PWA (Phase 4B)
 api_router.include_router(push.router)
 api_router.include_router(oncall.router)
+api_router.include_router(siem_content.router)
+api_router.include_router(operating_model.router)
 api_router.include_router(approvals.router)
 api_router.include_router(outbound_webhooks.router)
 api_router.include_router(passkeys.router)
@@ -353,6 +366,7 @@ api_router.include_router(knowledge_base.router)
 api_router.include_router(taxii.router)
 api_router.include_router(taxii.admin_router)
 api_router.include_router(threat_intel.router)
+api_router.include_router(vuln_intel.router)
 api_router.include_router(posture.router)
 api_router.include_router(easm.router)
 api_router.include_router(identity_graph.router)

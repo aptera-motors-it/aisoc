@@ -20,7 +20,7 @@ Run modes
 * ``python scripts/sync_vendored_ssrf_guard.py --check``   — fail (exit 1) if the
   vendored file is missing or differs from the source. CI uses this mode.
 
-AiSOC — open-source AI Security Operations Center (MIT License)
+AiSOC — open-source AI Security Operations Center (AGPL-3.0)
 Author: Beenu Arora <beenu@cyble.com>
 """
 
@@ -57,6 +57,12 @@ VENDORED_FILES = (
     # (GHSA-78jg-x2ch-638f). A guard that drifts from the one the playbook
     # engine enforces is two SSRF policies wearing one name.
     REPO_ROOT / "services" / "actions" / "app" / "security" / "ssrf_guard.py",
+    # The threatintel copy exists because the intel crawler fetches URLs it
+    # discovered itself, by walking references out of vulnerability records
+    # rather than from any configured list. Nobody reviews those hosts before
+    # they are reached, so the address classification has to be the same one
+    # the rest of the platform enforces rather than a second opinion.
+    REPO_ROOT / "services" / "threatintel" / "app" / "security" / "ssrf_guard.py",
 )
 
 

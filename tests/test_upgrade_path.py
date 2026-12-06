@@ -30,8 +30,12 @@ measured more than any other.
 
 from __future__ import annotations
 
+import ast
+import importlib.util
+import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -39,12 +43,16 @@ import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 MAKEFILE = ROOT / "Makefile"
 DETECTOR = ROOT / "scripts/pending_migrations.py"
+#: The one implementation of the on-disk-versus-applied comparison. Section 4
+#: is what keeps it the only one.
+SKEW_MODULE = ROOT / "services/api/app/services/schema_skew.py"
 MIGRATIONS = ROOT / "services" / "api" / "migrations"
 CLI_MAIN = ROOT / "packages" / "aisoc-cli" / "src" / "aisoc_cli" / "main.py"
 
@@ -276,6 +284,92 @@ def test_live_unreadable_database_is_unknown_never_current(live_pg: str) -> None
     assert result.returncode == 4, f"expected exit 4 (unknown); got {result.returncode}\n{result.stdout}\n{result.stderr}"
 
 
+@pytest.fixture(scope="module")
+def live_pg_initdb() -> Iterator[str]:
+    """A throwaway Postgres built the way `make up` builds one.
+
+    The repository's own initdb hooks are mounted, so the migration chain is
+    applied by `infra/postgres/initdb/10_apply_migrations.sh` as the data
+    directory is created — the exact state the detector reads on the first
+    run of a fresh install. The plain `live_pg` fixture above cannot stand in
+    for this: it starts empty, and the defect this exists to catch lives in
+    what the hook does and does not leave behind.
+    """
+    name = f"aisoc-updinfra-initdb-pg-{uuid.uuid4().hex[:8]}"
+    subprocess.run(
+        [
+            "docker",
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            name,
+            "-e",
+            "POSTGRES_PASSWORD=probe",
+            "-e",
+            "POSTGRES_USER=aisoc",
+            "-e",
+            "POSTGRES_DB=aisoc",
+            "-v",
+            f"{ROOT / 'infra' / 'postgres' / 'initdb'}:/docker-entrypoint-initdb.d:ro",
+            "-v",
+            f"{MIGRATIONS}:/aisoc/migrations:ro",
+            "postgres:16-alpine",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    try:
+        # The hook applies the whole chain before the real server starts, and
+        # `pg_isready` over TCP cannot succeed against the temporary initdb
+        # server (`listen_addresses=''`) — same reasoning as the Makefile's
+        # `_wait_postgres`. So readiness here means "installed", not merely
+        # "booted", which is why the deadline is generous: it waits out ~160
+        # migration files, not a container start.
+        for _ in range(240):
+            ready = subprocess.run(
+                ["docker", "exec", name, "pg_isready", "-h", "127.0.0.1", "-U", "aisoc"],
+                capture_output=True,
+            )
+            if ready.returncode == 0:
+                break
+            time.sleep(1)
+        else:
+            logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True)
+            pytest.fail(f"initdb Postgres never became ready; container logs:\n{logs.stdout}\n{logs.stderr}")
+        yield name
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+
+
+@requires_docker
+def test_live_initdb_installed_database_is_current(live_pg_initdb: str) -> None:
+    """A database the initdb hook has just fully built must read as current.
+
+    Before the hook recorded what it applied, this state — every table
+    present, no `aisoc_schema_migrations` — read as *behind the entire
+    chain*, so the very first `make up` built the schema and then refused to
+    start the stack it had just built, and the `make upgrade` it suggested
+    re-applied all ~160 files under strict mode. Reported by a community
+    contributor on #353.
+    """
+    # Guard: the hook really ran. Without this, an image that silently skipped
+    # its init hooks would turn the assertion below into the `fresh` case,
+    # which passes for the wrong reason.
+    tables = int(_psql(live_pg_initdb, "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'"))
+    assert tables > 50, f"initdb hook does not appear to have applied the chain ({tables} tables)"
+
+    result = _detect(live_pg_initdb)
+    assert result.returncode == 0, f"expected exit 0 (up to date); got {result.returncode}\n{result.stdout}\n{result.stderr}"
+    assert "up to date" in result.stdout.lower(), result.stdout
+
+    # And the record matches the chain exactly, by name — the same names the
+    # runtime runner would have recorded, so an upgrade in place starts from
+    # the truth rather than from zero.
+    recorded = {line.strip() for line in _psql(live_pg_initdb, "SELECT name FROM aisoc_schema_migrations").splitlines() if line.strip()}
+    assert recorded == set(_on_disk())
+
+
 def test_detector_refuses_a_tree_with_no_migrations(tmp_path: Path) -> None:
     """A gate that credits an empty tree credits every tree.
 
@@ -330,9 +424,9 @@ def test_upgrade_target_exists_and_is_ordered() -> None:
     text = MAKEFILE.read_text(encoding="utf-8")
     assert re.search(r"^upgrade:", text, re.MULTILINE), "no `make upgrade` target"
     recipe = _recipe("upgrade")
-    for token in ("preflight_upgrade.py", "run_migrations"):
+    for token in ("preflight_upgrade.py", "upgrade_migrations.py"):
         assert token in recipe, f"`make upgrade` never runs {token}:\n{recipe}"
-    assert recipe.index("preflight_upgrade.py") < recipe.index("run_migrations"), (
+    assert recipe.index("preflight_upgrade.py") < recipe.index("upgrade_migrations.py"), (
         "the preflight runs after the migration, which is too late to refuse"
     )
 
@@ -345,6 +439,94 @@ def test_upgrade_is_declared_phony_and_advertised() -> None:
     assert "make upgrade" in text, "`make upgrade` is never named in the help output"
 
 
+def _run_gateway_make(
+    tmp_path: Path, target: str, profile: str = "", *, fail_reload: bool = False
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+    """Execute the real make recipes, recording Compose calls without a daemon.
+
+    Database and readiness steps are replaced with recorders. This checks
+    orchestration and failure propagation, not Docker's mount behaviour or a
+    live provider connection.
+    """
+    recorder = tmp_path / "record.py"
+    recorder.write_text(
+        "import json, os, sys\n"
+        "with open('calls.jsonl', 'a') as output:\n"
+        "    output.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if '--force-recreate' in sys.argv and os.environ.get('FAIL_RELOAD') == '1':\n"
+        "    sys.exit(17)\n",
+        encoding="utf-8",
+    )
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "preflight_upgrade.py").write_text(recorder.read_text(encoding="utf-8"), encoding="utf-8")
+    command = f"{shlex.quote(sys.executable)} {shlex.quote(str(recorder))}"
+    overrides = "\n".join(f"{step}:\n\t@{command} {step}\n" for step in ("_upgrade_backup", "_refresh", "_migrate", "_ports", "_wait"))
+    (tmp_path / "Makefile").write_text(MAKEFILE.read_text(encoding="utf-8") + "\n" + overrides, encoding="utf-8")
+    result = subprocess.run(
+        [
+            "make",
+            "--no-print-directory",
+            target,
+            f"COMPOSE={command} compose -f docker-compose.yml -f provider.yml",
+            f"PYTHON={sys.executable}",
+            f"PROFILE={profile}",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "FAIL_RELOAD": "1" if fail_reload else "0"},
+    )
+    log = tmp_path / "calls.jsonl"
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+    return result, calls
+
+
+@pytest.mark.parametrize("profile", ["", "full"])
+def test_upgrade_reloads_gateway_before_waiting(tmp_path: Path, profile: str) -> None:
+    """Mounted config bytes can change while Compose's service hash stays equal."""
+    result, calls = _run_gateway_make(tmp_path, "upgrade", profile)
+    assert result.returncode == 0, result.stdout + result.stderr
+    prefix = ["compose", "-f", "docker-compose.yml", "-f", "provider.yml"]
+    if profile:
+        prefix += ["--profile", profile]
+    compose_calls = [call for call in calls if call and call[0] == "compose"]
+    assert compose_calls == [
+        prefix + ["up", "-d"],
+        prefix + ["up", "-d", "--no-deps", "--force-recreate", "litellm"],
+    ]
+    assert calls.index(["_migrate"]) < calls.index(compose_calls[0])
+    assert calls.index(compose_calls[1]) < calls.index(["_wait"])
+
+
+def test_gateway_reload_targets_only_litellm(tmp_path: Path) -> None:
+    result, calls = _run_gateway_make(tmp_path, "llm-reload")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls == [
+        [
+            "compose",
+            "-f",
+            "docker-compose.yml",
+            "-f",
+            "provider.yml",
+            "up",
+            "-d",
+            "--no-deps",
+            "--force-recreate",
+            "litellm",
+        ]
+    ]
+
+
+@pytest.mark.parametrize("target", ["upgrade", "llm-reload"])
+def test_gateway_reload_failure_is_not_reported_as_success(tmp_path: Path, target: str) -> None:
+    result, calls = _run_gateway_make(tmp_path, target, fail_reload=True)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert any("--force-recreate" in call for call in calls)
+    assert ["_wait"] not in calls
+    assert "Upgrade complete" not in result.stdout
+
+
 # ── 3. strict mode, everywhere migrations are applied ────────────────────────
 
 
@@ -352,10 +534,23 @@ def test_make_upgrade_sets_strict_mode() -> None:
     """Without it the runner logs the failure and returns: exit 0 over a
     partially-applied schema, which is the worst of both outcomes."""
     recipe = _recipe("upgrade")
-    assert STRICT in recipe, (
-        f"`make upgrade` applies migrations without {STRICT}; a failed migration "
-        f"would exit 0 and the upgrade would report success.\n{recipe}"
-    )
+    assert "scripts/upgrade_migrations.py" in recipe, recipe
+    tree = ast.parse((ROOT / "scripts/upgrade_migrations.py").read_text(encoding="utf-8"))
+    commands = [
+        node.args[0]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "subprocess"
+        and node.func.attr == "run"
+        and node.args
+        and isinstance(node.args[0], ast.List)
+    ]
+    assert commands, "the upgrade helper does not execute Compose"
+    arguments = [node.value for node in commands[0].elts if isinstance(node, ast.Constant)]
+    assert f"{STRICT}=1" in arguments, "strict mode is not passed to the one-off container"
+    assert arguments.index("-e") < arguments.index(f"{STRICT}=1") < arguments.index("api")
 
 
 def test_cli_db_upgrade_sets_strict_mode_inside_the_container() -> None:
@@ -393,3 +588,120 @@ def test_cli_db_upgrade_sets_strict_mode_inside_the_container() -> None:
         f"`-e` appears after the module argument, where docker treats it as an argument to the command rather than as an exec flag:\n{cmd}"
     )
     assert cmd.index('"-e"') < cmd.index("service"), f"`-e` appears after the service name, where docker stops parsing exec flags:\n{cmd}"
+
+
+# ── 4. one comparison, two policies ──────────────────────────────────────────
+#
+# `scripts/pending_migrations.py` and `services/api/app/services/schema_skew.py`
+# ask the same question of the same two sets. They used to answer it with two
+# copies of the set arithmetic, which had already drifted — the service
+# skipped a directory named `*.sql` and the script counted it — and this
+# repository has shipped that shape twice before, as two case tables and two
+# `playbook.schema.json` files.
+#
+# The arithmetic is now one implementation. What stays different is the
+# verdict on exactly one case, and these tests are what stop a second
+# difference appearing without anyone deciding on it.
+
+
+def _detector_module() -> Any:
+    """`scripts/pending_migrations.py`, imported rather than run."""
+    spec = importlib.util.spec_from_file_location("_aisoc_pending_migrations_under_test", DETECTOR)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_detector_reads_the_services_comparison_rather_than_keeping_a_copy() -> None:
+    """There is one implementation, and the script is pointed at it."""
+    detector = _detector_module()
+
+    assert detector._SKEW_MODULE == SKEW_MODULE, "the detector is pointed at some other file"
+    assert SKEW_MODULE.is_file(), "the shared comparison is not where the detector looks for it"
+
+    skew = detector._schema_skew()
+    assert skew is not None, "the detector could not load the shared comparison"
+    assert Path(skew.__file__).resolve() == SKEW_MODULE
+
+    for name in ("migrations_on_disk", "pending"):
+        assert not hasattr(detector, name), (
+            f"`{name}` is defined in the detector again. The comparison belongs in "
+            f"{SKEW_MODULE.name}; a second copy here is the drift this section exists to stop."
+        )
+
+
+def test_the_shared_comparison_stays_importable_from_a_script() -> None:
+    """Its pure half imports nothing but the standard library.
+
+    This is the property that lets one implementation serve both callers:
+    `scripts/` and `services/api` share no Python path and no dependency set,
+    so a module-scope `from sqlalchemy import ...` would force the script
+    back to a copy of its own. The database read defers its imports for
+    exactly this reason.
+    """
+    tree = ast.parse(SKEW_MODULE.read_text(encoding="utf-8"))
+    roots: set[str] = set()
+    for node in tree.body:  # top level only; deferred imports live inside functions
+        if isinstance(node, ast.Import):
+            roots.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            roots.add(node.module.split(".")[0])
+    third_party = sorted(r for r in roots if r not in sys.stdlib_module_names)
+    assert third_party == [], (
+        f"{SKEW_MODULE.name} imports {third_party} at module scope, so a script cannot "
+        "load it and the comparison has to be duplicated again. Defer the import into "
+        "the function that needs it."
+    )
+
+
+#: Every shape the two callers can be handed. `applied=None` is the database
+#: that could not be read, which is not the same as one that has applied
+#: nothing.
+_SKEW_CASES: tuple[tuple[str, set[str] | None, list[str]], ...] = (
+    ("nothing anywhere", set(), []),
+    ("fully applied", {"001_a.sql", "002_b.sql"}, ["001_a.sql", "002_b.sql"]),
+    ("one pending", {"001_a.sql"}, ["001_a.sql", "002_b.sql"]),
+    ("all pending", set(), ["001_a.sql", "002_b.sql"]),
+    ("applied but not on disk", {"001_a.sql", "009_rolled_back.sql"}, ["001_a.sql"]),
+    ("both directions at once", {"001_a.sql", "009_rolled_back.sql"}, ["001_a.sql", "002_b.sql"]),
+    ("unreadable database", None, ["001_a.sql"]),
+)
+
+#: The one case the two are allowed to disagree on, named so that a second
+#: one cannot appear silently.
+_DECLARED_DIVERGENCE = "applied but not on disk"
+
+
+@pytest.mark.parametrize(("label", "applied", "on_disk"), _SKEW_CASES, ids=[c[0] for c in _SKEW_CASES])
+def test_the_two_callers_agree_except_on_the_declared_case(label: str, applied: set[str] | None, on_disk: list[str]) -> None:
+    """`/readyz` healthy and `pending_migrations` exit 0 mean the same thing — once."""
+    detector = _detector_module()
+    skew = detector._schema_skew()
+    verdict = skew.evaluate_skew(applied=applied, on_disk=on_disk)
+    code = detector.exit_code_for(verdict)
+
+    if label == _DECLARED_DIVERGENCE:
+        assert verdict.state == "skewed" and not verdict.pending and verdict.applied_not_on_disk
+        assert verdict.healthy is False, "the service must still call a rollback skew"
+        assert code == detector.OK, (
+            "the detector must still exit 0: it answers 'run `make upgrade`?', and "
+            "upgrading applies migrations forward, so it cannot fix a rollback"
+        )
+        return
+
+    assert verdict.healthy == (code == detector.OK), (
+        f"{label}: the service says healthy={verdict.healthy} and the detector exits {code}. "
+        f"Only '{_DECLARED_DIVERGENCE}' is allowed to disagree, and that difference is "
+        "stated in the detector's docstring and implemented in one branch of `exit_code_for`."
+    )
+
+
+def test_an_unreadable_database_is_never_a_pass_on_either_side() -> None:
+    """The unknown bucket is not a clean bill of health for either caller."""
+    detector = _detector_module()
+    skew = detector._schema_skew()
+    verdict = skew.evaluate_skew(applied=None, on_disk=["001_a.sql"], reason="probe failed")
+    assert verdict.state == "unknown"
+    assert verdict.healthy is False
+    assert detector.exit_code_for(verdict) == detector.UNKNOWN

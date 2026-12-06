@@ -36,11 +36,25 @@ pipeline, the AI Copilot, the case workspace, and the hunt UI.
 | VirusTotal   | IP, domain, URL, hash   | API key   | `VIRUSTOTAL_API_KEY`                    |
 | AbuseIPDB    | IP                      | API key   | `ABUSEIPDB_API_KEY`                     |
 | GreyNoise    | IP                      | API key   | `GREYNOISE_API_KEY`                     |
+| Shodan       | IP                      | API key   | `SHODAN_API_KEY`                        |
+| IPinfo       | IP                      | API token | `IPINFO_API_KEY`                        |
+| IP2Location  | IP                      | API key   | `IP2LOCATION_IO_API_KEY`                |
+| VPNDetection | IP                      | API key   | `VPNDETECTION_API_KEY`                  |
+| URLScan      | domain, URL             | API key   | `URLSCAN_API_KEY`                       |
 
-Shodan (`SHODAN_API_KEY`), URLScan (`URLSCAN_API_KEY`) and IPinfo
-(`IPINFO_API_KEY`) are read from the environment but have **no client
-implementation yet** — there is no constructor for them and they are not in
-the fan-out, so setting those keys changes nothing today.
+Shodan contributes open ports, service banners, disclosed CVEs and geo/ASN.
+IPinfo adds geolocation and network ownership (context only — no risk score).
+IP2Location.io adds a second geolocation and network-context source — country,
+region, city and ASN on the free plan, the ISP name from the Starter plan, and
+VPN / Tor / data-center flags on the Plus and Security plans — also context
+only. Its [free tier](https://www.ip2location.io/pricing) is 50k lookups a
+month and requires attribution in a public-facing product
+([terms](https://www.ip2location.io/terms-of-use)).
+VPNDetection flags VPN, Tor and privacy relay addresses (iCloud Private Relay
+and the like) with their country and ASN, also context only; its key is free
+([terms](https://vpndetection.io/terms), [privacy](https://vpndetection.io/privacy)).
+URLScan reports prior-scan visibility and brand-impersonation phishing. As with
+every provider here, an empty key makes that provider a no-op.
 
 ### Commercial
 
@@ -55,10 +69,29 @@ the fan-out, so setting those keys changes nothing today.
 | Flashpoint                        | IP, domain, hash         | Bearer token         | `FLASHPOINT_API_KEY`                                  |
 | Intel 471                         | IP, domain, hash         | Basic (user + key)   | `INTEL471_USERNAME`, `INTEL471_API_KEY`               |
 | DomainTools Iris                  | Domain, IP               | Basic (user + key)   | `DOMAINTOOLS_USERNAME`, `DOMAINTOOLS_API_KEY`         |
-| RiskIQ PassiveTotal               | Domain, IP               | Basic (user + key)   | `RISKIQ_USERNAME`, `RISKIQ_API_KEY`                   |
 
 Configure only the providers you have access to. The orchestrator logs which
 providers are active at startup.
+
+### Retired providers
+
+**RiskIQ PassiveTotal** (`RISKIQ_USERNAME`, `RISKIQ_API_KEY`) was removed. The
+API it called no longer answers: RiskIQ was acquired by Microsoft, and
+`api.passivetotal.org` is now a CNAME to `www.riskiq.com` behind Azure Front
+Door, which presents a `*.azureedge.net` certificate. Every request failed the
+TLS handshake before the credentials were sent, so the provider had been
+contributing nothing but an error to each fan-out.
+
+Microsoft's named successor is Defender Threat Intelligence, reached through
+the Microsoft Graph `security/threatIntelligence` APIs. It is **not** a
+drop-in replacement — it authenticates with Entra ID OAuth2 and the
+`ThreatIntelligence.Read.All` permission rather than Basic auth, returns a
+different schema, and requires a Defender XDR or Sentinel licence. AiSOC does
+not implement it today; that remains an open gap rather than a quiet
+substitution.
+
+If either `RISKIQ_*` variable is still set, the service logs a warning at
+startup naming the retirement instead of ignoring it.
 
 ---
 

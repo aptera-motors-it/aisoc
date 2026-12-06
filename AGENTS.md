@@ -4,7 +4,7 @@ AiSOC is an open-source, AI-assisted Security Operations Center: telemetry comes
 in from your own security tools, gets normalized, matched against a detection
 corpus, correlated into alerts, triaged by an agent, and acted on through
 governed response verbs. It runs on your own infrastructure — cloud or
-on-premises — under the MIT license.
+on-premises — under the AGPL-3.0 license.
 
 This file is for anyone changing the code, human or AI. It is the short version;
 each section points at the thing that is authoritative. If this file and the
@@ -96,7 +96,7 @@ of these regenerates:
 | --- | --- | --- |
 | Executable detection rules | 2,966 of 7,407 on disk | `python3 scripts/generate_corpus_stats.py --check` |
 | Rules that cannot fire | 2 | `python3 scripts/check_detection_fields.py` |
-| Connectors | 91 | `python3 scripts/generate_connector_count.py --check` |
+| Connectors | 98 | `python3 scripts/generate_connector_count.py --check` |
 | Services per profile | CORE 16, full 22 (21 under the production overlay) | `python3 scripts/check_profile_service_counts.py` |
 | Claims with a gate behind them | 299 rows | `python3 scripts/check_claim_gate_matrix.py` |
 

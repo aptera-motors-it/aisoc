@@ -127,28 +127,36 @@ This split is deliberate. Identifiers are useful for support and observability (
 
 In addition to connector secrets, the same vault encrypts **per-tenant
 LLM credentials**. This is the substrate for "bring your own key"
-(BYOK): each tenant can point AiSOC at its own OpenAI account, Azure
-OpenAI deployment, Anthropic key, or self-hosted OpenAI-compatible
-gateway (Ollama / vLLM / LiteLLM) without leaking that key to other
-tenants on the same control plane.
+(BYOK): each tenant can point AiSOC at its own account with an AI lab,
+a cloud provider's hosted-model service, or a self-hosted
+OpenAI-compatible gateway (Ollama / vLLM / LiteLLM) without leaking that
+key to other tenants on the same control plane.
+
+A family is listed here when it has a distinct wire protocol or
+authentication mechanism, never because a vendor would like to be
+listed. Everything that speaks OpenAI Chat Completions over a bearer
+token is one family however many companies sell it, which is what
+`custom` has served since migration 038.
 
 ### Storage
 
 Migration `038_tenant_llm_credentials.sql` creates one row per tenant
-in `tenant_llm_credentials`:
+in `tenant_llm_credentials`; migration
+`183_llm_cloud_provider_families.sql` widens the provider CHECK
+additively, so no row written before it can be invalidated:
 
 | Column | Notes |
 |---|---|
 | `tenant_id` (PK) | Foreign key to `tenants.id`; one BYOK row per tenant |
-| `provider` | `openai`, `anthropic`, `azure-openai`, `openai-compatible` (CHECK constraint) |
-| `base_url` | Required for `openai-compatible`, optional for hosted providers |
+| `provider` | `openai`, `anthropic`, `google-gemini`, `azure-openai`, `google-vertex`, `aws-bedrock`, `local-ollama`, `local-vllm`, `local-litellm`, `custom` (CHECK constraint) |
+| `base_url` | Required for `azure-openai`, `google-vertex`, `aws-bedrock`, the three `local-*` runtimes and `custom`; optional for `openai`, `anthropic` and `google-gemini`, which have canonical endpoints |
 | `model` | Optional override; falls back to env if blank |
 | `api_key_vault` | The vault-encrypted token (`vault:v1:…`); never returned to the UI |
-| `settings` | Free-form JSONB for provider-specific knobs (e.g. Azure `api_version`) |
+| `settings` | Non-secret per-family fields, **allowlisted** — see below. Never free-form |
 | `enabled` | Operators can pause BYOK without deleting the row |
 | `created_at` / `updated_at` / `last_rotated_at` | Audit timestamps |
 
-The table has Row-Level Security bound to the same `app.tenant_id`
+The table has Row-Level Security bound to the same `app.current_tenant_id`
 GUC as every other tenant-scoped table; an authenticated user can
 only read or write their own tenant's row.
 
@@ -171,11 +179,29 @@ sending `api_key` keeps the existing ciphertext in place and bumps
 
 Provider invariants are enforced server-side:
 
-- `openai-compatible` rows require a `base_url` (we won't silently
-  default to `api.openai.com` for self-hosted gateways).
-- Hosted providers (`openai`, `anthropic`, `azure-openai`) require an
-  `api_key` on **first** write; subsequent writes can omit it to update
-  only `base_url` / `model` / `settings`.
+- `azure-openai`, `google-vertex`, `aws-bedrock`, the three `local-*`
+  runtimes and `custom` require a `base_url` — we will not silently
+  default to `api.openai.com` for a self-hosted gateway, Azure's
+  endpoint is per-resource, and Vertex and Bedrock are per-region, so
+  nobody can default any of them. A row of one of these families saved
+  without an endpoint is refused at resolve time too, not quietly
+  pointed at the deployment's own gateway: every fallback available at
+  that point would send the key somewhere the tenant did not choose.
+- Hosted providers (`openai`, `anthropic`, `google-gemini`,
+  `azure-openai`, `google-vertex`, `aws-bedrock`) require an `api_key`
+  on **first** write; subsequent writes can omit it to update only
+  `base_url` / `model` / `settings`.
+- `settings` is an allowlist per family, and an unknown key is
+  **refused** rather than ignored. The projection returns this column to
+  the console verbatim, so a pasted secret would otherwise be stored in
+  the one column that is neither encrypted nor redacted.
+
+  | Family | Accepted `settings` keys |
+  |---|---|
+  | `azure-openai` | `api_version` — pins a dated REST contract other than the shipped default |
+  | `google-vertex` | `project_id` (**required**), `region` |
+  | `aws-bedrock` | `region` |
+  | every other family | none; sending any key is refused |
 
 ### Audit
 

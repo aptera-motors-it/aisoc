@@ -23,7 +23,7 @@ export function Hero() {
           transition={{ duration: 0.6, ease: 'easeOut' }}
         >
           <span className="inline-flex items-center gap-2 rounded-full border border-velvet-emerald-mint/30 bg-velvet-emerald/10 px-3 py-1 text-xs font-semibold uppercase tracking-wider text-velvet-emerald-mint">
-            Open-source · MIT · community-maintained
+            Open-source · AGPL-3.0 · community-maintained
           </span>
 
           <h1 className="font-velvet-display font-normal mt-6 text-balance text-5xl leading-[1.05] tracking-tight text-velvet-content-primary md:text-6xl lg:text-7xl">
@@ -38,24 +38,34 @@ export function Hero() {
             detection drift tracking, and a knowledge-base RAG over your runbooks — all
             gated by a 200-incident eval harness on every PR to{' '}
             <code className="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-base">main</code>.
-            MIT-licensed and self-hostable — tryaisoc.com is the always-on demo.
+            AGPL-3.0-licensed and self-hostable — one command seeds a full demo
+            investigation on your own machine.
           </p>
 
           <div className="mt-8 flex flex-wrap items-center gap-3">
+            {/* The primary CTA pointed at a hosted case deep-link whose host
+                now redirects every path to the repository front page; there
+                is no hosted always-on demo. The quickstart's `make demo` is
+                the live path to the investigation this button promised. */}
             <a
-              href="https://tryaisoc.com/cases/INC-RT-001?tab=ledger"
+              href="https://beenuar.github.io/AiSOC/docs/quickstart"
               target="_blank"
               rel="noreferrer"
               className="group inline-flex items-center gap-2 rounded-lg bg-velvet-emerald px-5 py-3 text-sm font-semibold text-velvet-content-primary transition hover:bg-velvet-emerald-mint"
             >
-              Open the demo
+              Run the demo locally
               <svg viewBox="0 0 20 20" className="h-4 w-4 transition-transform group-hover:translate-x-0.5" fill="currentColor" aria-hidden="true">
                 <path d="M7.05 4.05a1 1 0 011.41 0l5 5a1 1 0 010 1.41l-5 5a1 1 0 11-1.41-1.41L11.09 10 7.05 5.46a1 1 0 010-1.41z" />
               </svg>
             </a>
+            {/* The marketing → product seam (UI program Phase 3): the one
+                button that carries a visitor into the console wears the
+                console's own brand glow on hover — the shared shadow-glow
+                scale, not an ad-hoc shadow — so the look they're about to
+                enter announces itself at the door. */}
             <Link
               href="/dashboard"
-              className="inline-flex items-center gap-2 rounded-lg border border-velvet-content-primary/15 bg-white/[0.04] px-5 py-3 text-sm font-semibold text-gray-200 transition hover:border-velvet-content-primary/30 hover:bg-white/[0.08]"
+              className="inline-flex items-center gap-2 rounded-lg border border-velvet-content-primary/15 bg-white/[0.04] px-5 py-3 text-sm font-semibold text-gray-200 transition hover:border-blue-400/40 hover:bg-white/[0.08] hover:shadow-glow-brand-md"
             >
               Open console
             </Link>
@@ -86,7 +96,7 @@ export function Hero() {
             />
             <Stat label="Agent decisions" value="Ledger" caption="prompt + tool + rationale per step" />
             <Stat label="Eval harness" value="200 cases" caption="runs in CI on every PR to main" />
-            <Stat label="License" value="MIT" caption="audit, fork, self-host" />
+            <Stat label="License" value="AGPL-3.0" caption="audit, fork, self-host" />
           </dl>
         </motion.div>
 

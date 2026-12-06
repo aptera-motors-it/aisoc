@@ -57,6 +57,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from apscheduler.events import EVENT_JOB_MAX_INSTANCES, EVENT_JOB_MISSED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -75,8 +76,9 @@ from app.ingest_client import IngestClient, IngestClientError
 from app.leader_lease import LeaderLease, election_enabled
 from app.pipeline import (
     apply_filter_rules,
-    compute_fingerprint,
-    diff_fingerprints,
+    compute_dynamic_fingerprint,
+    evaluate_drift,
+    stable_keys,
 )
 from app.security.credential_vault import CredentialVault, CredentialVaultError, get_vault
 from app.security.egress import EgressRefused, refuse_internal_destinations
@@ -236,6 +238,14 @@ class ConnectorScheduler:
         self._scheduler = AsyncIOScheduler(timezone="UTC")
         self._scheduler.start()
 
+        # A skipped run leaves no trace by default (#1971): with
+        # max_instances=1 the next run is dropped while a poll overruns, and
+        # the outage backfill only fires from last_outage_at, which a skip
+        # never sets. The listener records the skip so the gap it leaves is
+        # visible in the logs rather than silent; the connectors' own
+        # cursors are what close the gap.
+        self._scheduler.add_listener(self._on_scheduler_event, EVENT_JOB_MAX_INSTANCES | EVENT_JOB_MISSED)
+
         if self._lease is not None:
             # Renewal runs whether or not this replica is the leader: a
             # follower has to keep trying to acquire, or a dead leader is
@@ -282,6 +292,29 @@ class ConnectorScheduler:
         logger.info(
             "connector.scheduler.started reload_interval=%ss",
             self._reload_interval_s,
+        )
+
+    def _on_scheduler_event(self, event: Any) -> None:
+        """Record a poll run APScheduler skipped or missed (#1971).
+
+        A skip is not a connector failure: the poll that overran is still
+        running, so this records the skip and leaves ``last_outage_at``
+        alone rather than marking the connector unhealthy. The next poll's
+        window reaches back over the gap (see
+        ``BaseConnector.contiguous_since_seconds``), so the record exists
+        to explain a late event, not to trigger a backfill.
+        """
+        code = getattr(event, "code", None)
+        if code == EVENT_JOB_MAX_INSTANCES:
+            reason = "max_instances"
+        elif code == EVENT_JOB_MISSED:
+            reason = "misfire"
+        else:
+            return
+        logger.warning(
+            "connector.scheduler.poll_skipped job_id=%s reason=%s",
+            getattr(event, "job_id", None),
+            reason,
         )
 
     def _remove_all_poll_jobs(self) -> None:
@@ -711,34 +744,37 @@ class ConnectorScheduler:
         # legitimate upstream schema change by dropping all instances of
         # the new field. Empty batches return None and we don't update
         # the baseline in that case (see fingerprint.compute_fingerprint).
-        new_fingerprint = compute_fingerprint(kept)
+        new_fingerprint = compute_dynamic_fingerprint(kept)
         drift_detected = False
         drift_details: dict[str, Any] | None = None
 
-        if new_fingerprint is not None and target.schema_fingerprint is not None:
-            if new_fingerprint != target.schema_fingerprint:
+        # Drift-sentinel v2: the baseline is the persisted *stable core*
+        # field set (`schema_fields`, migration 164) — dynamic param_* names
+        # and conditional optional fields are excluded because they vary
+        # legitimately between batches on busy tenants, and a hash over the
+        # full union made every ordinary poll look like drift. Drift is now
+        # flagged ONLY when a baseline core field disappears: the
+        # rename/removal failure mode this sentinel exists to catch.
+        # Additions (including brand-new core fields) silently grow the
+        # baseline; `schema_fields` and the fingerprint are advanced
+        # together in _record_success so the baseline never goes stale.
+        current_keys = sorted(stable_keys(kept))
+        baseline_fields = list(target.schema_fields or [])
+
+        if new_fingerprint is not None and baseline_fields:
+            eval_result = evaluate_drift(baseline_fields, current_keys)
+            if eval_result["drift_detected"]:
                 drift_detected = True
-                # Recompute the union of keys so we can describe what
-                # changed. We don't store prior keys in the row (only the
-                # hash), so we approximate "removed" by diffing against
-                # the current batch's keys vs. the keys set we'd expect
-                # from the prior fingerprint. Since we don't have the
-                # prior keys, we record the new key set and ``added`` is
-                # the entire new set. This is good enough for the UI to
-                # surface "schema changed at <timestamp>"; a future
-                # iteration can persist the prior key list.
-                current_keys = sorted({k for ev in kept for k in ev.keys()})
-                drift_details = diff_fingerprints(
-                    previous_keys=[],  # baseline keys not persisted yet
-                    current_keys=current_keys,
-                )
+                drift_details = dict(eval_result)
+                drift_details.pop("drift_detected", None)
                 drift_details["sample_event_count"] = len(kept)
                 drift_details["new_fingerprint"] = new_fingerprint
                 drift_details["previous_fingerprint"] = target.schema_fingerprint
                 logger.warning(
-                    "connector.scheduler.schema_drift id=%s type=%s added=%d",
+                    "connector.scheduler.schema_drift id=%s type=%s removed=%d added=%d",
                     connector_id,
                     target.connector_type,
+                    len(drift_details.get("removed", [])),
                     len(drift_details.get("added", [])),
                 )
 
@@ -886,6 +922,7 @@ class ConnectorScheduler:
             events_added=accepted,
             events_dropped=dropped_count,
             schema_fingerprint=new_fingerprint,
+            schema_fields=current_keys if new_fingerprint is not None else None,
             last_event_at=last_event_at,
             last_event_kind=last_event_kind,
         )
@@ -927,6 +964,7 @@ class ConnectorScheduler:
         events_added: int,
         events_dropped: int = 0,
         schema_fingerprint: str | None = None,
+        schema_fields: list[str] | None = None,
         last_event_at: datetime | None = None,
         last_event_kind: str | None = None,
     ) -> None:
@@ -940,6 +978,7 @@ class ConnectorScheduler:
                     events_added=events_added,
                     events_dropped=events_dropped,
                     schema_fingerprint=schema_fingerprint,
+                    schema_fields=schema_fields,
                     last_event_at=last_event_at,
                     last_event_kind=last_event_kind,
                 )

@@ -7,6 +7,7 @@ Endpoints:
   GET  /api/v1/investigations/{run_id}/report.md
   GET  /api/v1/investigations/{run_id}/report.html
   GET  /api/v1/investigations/{run_id}/report.pdf  → weasyprint PDF
+  GET  /api/v1/investigations/{run_id}/case-report-export  → case-verified report content
   WS   /api/v1/investigations/{run_id}/stream  → SSE-style step stream
 """
 
@@ -23,8 +24,9 @@ from uuid import UUID, uuid4
 import httpx
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from app.graph.runner import default_budget
 from app.investigator import InvestigatorOrchestrator, ledger
@@ -379,6 +381,12 @@ async def launch_investigation(
     _runs[run_id] = {
         "run_id": run_id,
         "case_id": case_id,
+        # The owner. Every read route compares this against the caller's
+        # resolved tenant (GHSA-mpxh-f6q6-6w8g): the store is process-wide
+        # and keyed by run_id alone, so without the comparison any
+        # authenticated tenant could read another tenant's run — status,
+        # audit log, recon/forensic/responder output and the full report.
+        "tenant_id": body.tenant_id,
         "status": "running",
         "started_at": datetime.utcnow().isoformat(),
     }
@@ -392,12 +400,25 @@ async def launch_investigation(
     )
 
 
+def _run_for_principal(run_id: str, principal: Any, *, detail: str) -> dict[str, Any]:
+    """The caller's run — or the same 404 whether it is absent or another tenant's.
+
+    Mirrors the triage poll's check (GHSA-mpxh-f6q6-6w8g): the store is
+    process-wide and keyed by run_id alone, so every read route must compare
+    the run's owner with the caller's resolved tenant. The wrong-tenant branch
+    answers with the exact shape of the not-found branch so a probing caller
+    cannot distinguish "wrong tenant" from "no such run".
+    """
+    run = _runs.get(run_id)
+    if not run or str(run.get("tenant_id")) != str(scoped_tenant_or_403(principal)):
+        raise HTTPException(status_code=404, detail=detail)
+    return run
+
+
 @router.get("/investigations/{run_id}")
 async def get_investigation(run_id: str, principal: ScopedPrincipal):
     """Poll investigation status and results."""
-    run = _runs.get(run_id)
-    if not run:
-        raise HTTPException(status_code=404, detail="Investigation run not found")
+    run = _run_for_principal(run_id, principal, detail="Investigation run not found")
     # Strip large fields from polling response — use dedicated endpoints instead
     slim = {k: v for k, v in run.items() if k not in ("report_md", "report_html")}
     return slim
@@ -406,9 +427,7 @@ async def get_investigation(run_id: str, principal: ScopedPrincipal):
 @router.get("/investigations/{run_id}/report.md", response_class=PlainTextResponse)
 async def get_report_md(run_id: str, principal: ScopedPrincipal):
     """Download the Markdown incident report."""
-    run = _runs.get(run_id)
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
+    run = _run_for_principal(run_id, principal, detail="Run not found")
     if run["status"] != "completed":
         raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
     return run.get("report_md", "")
@@ -417,9 +436,7 @@ async def get_report_md(run_id: str, principal: ScopedPrincipal):
 @router.get("/investigations/{run_id}/report.html", response_class=HTMLResponse)
 async def get_report_html(run_id: str, principal: ScopedPrincipal):
     """Download the HTML incident report."""
-    run = _runs.get(run_id)
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
+    run = _run_for_principal(run_id, principal, detail="Run not found")
     if run["status"] != "completed":
         raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
     return run.get("report_html", "<html><body>No report yet.</body></html>")
@@ -430,9 +447,7 @@ async def get_report_pdf(run_id: str, principal: ScopedPrincipal):
     """Download the PDF incident report (rendered from HTML via weasyprint)."""
     from fastapi.responses import Response as FastAPIResponse
 
-    run = _runs.get(run_id)
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
+    run = _run_for_principal(run_id, principal, detail="Run not found")
     if run["status"] != "completed":
         raise HTTPException(status_code=409, detail=f"Investigation is {run['status']}")
 
@@ -457,6 +472,55 @@ async def get_report_pdf(run_id: str, principal: ScopedPrincipal):
         ) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"PDF generation failed: {exc}") from exc
+
+
+def _reject_case_pdf_resource(_url: str) -> dict[str, Any]:
+    raise ValueError("Resource loading is disabled for case PDF exports")
+
+
+def _render_case_pdf(html_content: str) -> bytes:
+    import weasyprint  # type: ignore
+
+    fetcher_class = getattr(weasyprint, "URLFetcher", None)
+    fetcher = fetcher_class(allowed_protocols=()) if fetcher_class is not None else _reject_case_pdf_resource
+    return weasyprint.HTML(string=html_content, url_fetcher=fetcher).write_pdf()
+
+
+@router.get("/investigations/{run_id}/case-report-export")
+async def get_case_report_export(
+    run_id: str,
+    principal: ScopedPrincipal,
+    case_id: UUID,
+    case_number: str | None = None,
+    try_pdf: bool = False,
+) -> Response:
+    """Export a case-bound run from the replica that owns it."""
+    if principal.subject != "service":
+        raise HTTPException(status_code=403, detail="Service authentication required")
+    run = _run_for_principal(run_id, principal, detail="Run not found")
+    allowed_cases = {str(case_id)}
+    if case_number:
+        allowed_cases.add(case_number)
+    if not isinstance(run.get("case_id"), str) or run["case_id"] not in allowed_cases:
+        raise HTTPException(status_code=404, detail="Run not found", headers={"X-AiSOC-Report-Rejected": "case-mismatch"})
+    if run.get("status") != "completed":
+        raise HTTPException(status_code=409, detail="Report not yet available: investigation is not complete")
+    html_content = run.get("report_html")
+    if not isinstance(html_content, str) or not html_content.strip():
+        raise HTTPException(status_code=404, detail="Report not yet generated")
+
+    if try_pdf:
+        # The renderer is optional in Agents. Prefer the API image's
+        # locked renderer unless the API explicitly asks for native recovery.
+        try:
+            pdf = await run_in_threadpool(_render_case_pdf, html_content)
+        except ImportError:
+            pass
+        except Exception:  # noqa: BLE001 - a failed optional renderer cannot hide the verified HTML.
+            logger.exception("case_pdf.render_failed")
+        else:
+            return Response(content=pdf, media_type="application/pdf")
+    return JSONResponse({"report_html": html_content})
 
 
 @router.websocket("/investigations/{run_id}/stream")
@@ -487,8 +551,13 @@ async def stream_investigation(ws: WebSocket, run_id: str):
 
     await ws.accept()
     try:
-        # If a background run exists, tail it via polling
-        if run_id in _runs:
+        # If a background run exists AND belongs to this caller's tenant, tail
+        # it. A run owned by another tenant behaves exactly like no run at all
+        # (GHSA-mpxh-f6q6-6w8g): the caller falls through to the ad-hoc branch,
+        # which investigates under their own tenant — indistinguishable from
+        # the unknown-run case, so the socket is not an existence oracle.
+        _ws_run = _runs.get(run_id)
+        if _ws_run is not None and str(_ws_run.get("tenant_id")) == tenant_id:
             seen = 0
             while True:
                 run = _runs.get(run_id, {})

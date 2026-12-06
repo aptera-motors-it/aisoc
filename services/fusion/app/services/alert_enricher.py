@@ -9,8 +9,8 @@ the platform already collects.
 This module closes that gap: at fuse time it extracts the alert's IOCs, calls
 the enrichment service (which fans out to the configured TI providers + CISA
 KEV), and merges the results into ``fused.enrichments`` using exactly the schema
-the confidence scorer (``misp`` / ``otx`` / ``taxii`` / ``kev`` / ``virustotal``
-hits) and ``apply_vuln_boost`` (``vulnerabilities`` list) expect.
+the confidence scorer (``misp`` / ``otx`` / ``taxii`` / ``kev`` / ``netapi`` /
+``virustotal`` hits) and ``apply_vuln_boost`` (``vulnerabilities`` list) expect.
 
 Honesty + robustness:
 
@@ -23,6 +23,7 @@ Honesty + robustness:
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import httpx
@@ -32,6 +33,25 @@ from app.models.alert import RawAlert
 from app.services.ioc_match import TenantIocMatcher
 
 logger = structlog.get_logger()
+
+
+def _service_headers(tenant_id: str) -> dict[str, str]:
+    """Headers for a service call to the enrichment service.
+
+    Client-side mirror of its token resolution — per-service override first,
+    then the platform token — the same pattern the API's DLQ gateway uses
+    toward this service. The tenant header is the platform convention
+    (GHSA-qf6m-hgwv-65f9): enrichment refuses a service token that does not
+    declare which tenant it acts for.
+    """
+    headers: dict[str, str] = {}
+    token = (os.getenv("AISOC_ENRICHMENT_SERVICE_TOKEN") or os.getenv("AISOC_SERVICE_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if tenant_id.strip():
+        headers["X-AiSOC-Tenant-ID"] = tenant_id.strip()
+    return headers
+
 
 # Alert IOC field -> enrichment ioc_type.
 _IOC_FIELDS: tuple[tuple[str, str], ...] = (
@@ -51,6 +71,10 @@ _SOURCE_TO_TI_KEY: dict[str, str] = {
     "alienvault": "otx",
     "misp": "misp",
     "taxii": "taxii",
+    # Keyless public feed polled by services/threatintel. The Go threat-intel
+    # provider surfaces a feed hit under the stored IOC's own lower-cased
+    # `source`, which that client writes as `netapi`.
+    "netapi": "netapi",
 }
 
 
@@ -78,16 +102,34 @@ class AlertEnricher:
 
     @staticmethod
     def extract_iocs(alert: RawAlert) -> list[dict[str, str]]:
-        """Distinct (ioc_type, value) pairs from the alert's IOC fields."""
+        """Distinct (ioc_type, value) pairs from the alert's IOC fields.
+
+        The scalar IOC fields contribute one hash — the primary ``file_hash``
+        the promoter lifts from ``file.fingerprints[0]``. But an EDR file can
+        be known to a threat-intel feed, or to the tenant's own indicator
+        store, under *any* algorithm (a feed may list the MD5 while the alert's
+        strongest hash is the SHA-256). So every fingerprint carried in the
+        OCSF event — stored verbatim as ``raw_event`` — is emitted as a hash
+        IOC, deduplicated by value. Matching then hits whichever algorithm the
+        corpus holds, not only the primary one.
+        """
         seen: set[tuple[str, str]] = set()
         items: list[dict[str, str]] = []
+
+        def _add(ioc_type: str, value: str) -> None:
+            key = (ioc_type, value)
+            if key not in seen:
+                seen.add(key)
+                items.append({"ioc_type": ioc_type, "value": value})
+
         for field, ioc_type in _IOC_FIELDS:
             val = getattr(alert, field, None)
             if isinstance(val, str) and val.strip():
-                key = (ioc_type, val.strip())
-                if key not in seen:
-                    seen.add(key)
-                    items.append({"ioc_type": ioc_type, "value": val.strip()})
+                _add(ioc_type, val.strip())
+
+        for value in _fingerprint_values(getattr(alert, "raw_event", None)):
+            _add("hash", value)
+
         return items
 
     async def enrich(self, alert: RawAlert) -> dict[str, Any]:
@@ -95,6 +137,14 @@ class AlertEnricher:
         items = self.extract_iocs(alert)
         if not items:
             return {}
+
+        # The enrichment service's threatintel feed-lookup provider must declare
+        # a tenant to authenticate its service call, and the enrichment cache is
+        # tenant-scoped, so carry the alert's tenant on every bulk item.
+        alert_tenant = str(getattr(alert, "tenant_id", "") or "")
+        if alert_tenant:
+            for item in items:
+                item["tenant_id"] = alert_tenant
 
         # The tenant's own store first, because it works without the
         # `full` profile. Its result is merged under the external one when
@@ -108,7 +158,15 @@ class AlertEnricher:
 
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.post(f"{self._base_url}/enrich/bulk", json={"items": items})
+                resp = await client.post(
+                    f"{self._base_url}/enrich/bulk",
+                    json={"items": items},
+                    # The enrichment service authenticates callers
+                    # (GHSA-qf6m-hgwv-65f9): the service token plus the
+                    # alert's own tenant, declared on the platform header.
+                    # Every item in this batch carries that same tenant.
+                    headers=_service_headers(alert_tenant),
+                )
                 resp.raise_for_status()
                 results = resp.json().get("results", [])
         except Exception as exc:  # noqa: BLE001 — best-effort; never block fusion
@@ -200,6 +258,33 @@ class AlertEnricher:
                 "sources": sorted(source_matches.keys()),
             }
         return enrichments
+
+
+def _fingerprint_values(raw_event: Any) -> list[str]:
+    """Every ``file.fingerprints[*].value`` in an OCSF event, order preserved.
+
+    Read defensively: a missing or non-dict ``file``, a non-list
+    ``fingerprints``, or a malformed entry (not a dict, no ``value``, an empty
+    or non-string ``value``) contributes nothing rather than raising. The
+    promoter stores the whole OCSF event as ``raw_event``, so this is where the
+    file's full hash set lives after ingest projects it.
+    """
+    if not isinstance(raw_event, dict):
+        return []
+    file_obj = raw_event.get("file")
+    if not isinstance(file_obj, dict):
+        return []
+    fingerprints = file_obj.get("fingerprints")
+    if not isinstance(fingerprints, list):
+        return []
+    values: list[str] = []
+    for fp in fingerprints:
+        if not isinstance(fp, dict):
+            continue
+        value = fp.get("value")
+        if isinstance(value, str) and value.strip():
+            values.append(value.strip())
+    return values
 
 
 def _as_float(value: Any) -> float:

@@ -37,10 +37,10 @@ def _fake_client_factory(resp=None, *, error: Exception | None = None):
         async def __aexit__(self, *a):
             return False
 
-        async def post(self, url, json=None):
+        async def post(self, url, json=None, headers=None):
             if error is not None:
                 raise error
-            _fake_client_factory.last = {"url": url, "json": json}
+            _fake_client_factory.last = {"url": url, "json": json, "headers": headers or {}}
             return resp
 
     return _FakeClient
@@ -64,6 +64,68 @@ def test_extract_iocs_deduplicates_and_types():
     assert {"ioc_type": "domain", "value": "evil.test"} in items
     assert {"ioc_type": "hash", "value": "abcd"} in items
     assert sum(1 for i in items if i["value"] == "1.2.3.4") == 1
+
+
+_SHA256 = "a" * 64
+_SHA1 = "b" * 40
+_MD5 = "c" * 32
+
+
+def _edr_alert(**kw) -> RawAlert:
+    """An EDR alert whose OCSF event carries the file's full fingerprint set.
+
+    This mirrors what the ingest normalizer projects into ``file.fingerprints``
+    and what the promoter stores verbatim as ``raw_event`` — strongest hash
+    first, so ``fingerprints[0].value`` is the ``file_hash`` the promoter lifts.
+    """
+    fps = [
+        {"algorithm_id": 3, "algorithm": "SHA-256", "value": _SHA256},
+        {"algorithm_id": 2, "algorithm": "SHA-1", "value": _SHA1},
+        {"algorithm_id": 1, "algorithm": "MD5", "value": _MD5},
+    ]
+    return _alert(file_hash=_SHA256, raw_event={"file": {"fingerprints": fps}}, **kw)
+
+
+def test_extract_iocs_emits_every_fingerprint_hash():
+    # A feed or the tenant's own store may carry the file by any algorithm, so
+    # every fingerprint — not only the primary file_hash — becomes a hash IOC.
+    items = AlertEnricher.extract_iocs(_edr_alert())
+    hashes = {i["value"] for i in items if i["ioc_type"] == "hash"}
+    assert hashes == {_SHA256, _SHA1, _MD5}
+
+
+def test_extract_iocs_does_not_duplicate_primary_fingerprint():
+    # file_hash == fingerprints[0].value — it must appear exactly once, and the
+    # three distinct fingerprints produce three hash IOCs, no dupes.
+    items = AlertEnricher.extract_iocs(_edr_alert())
+    assert sum(1 for i in items if i["value"] == _SHA256) == 1
+    assert sum(1 for i in items if i["ioc_type"] == "hash") == 3
+
+
+def test_extract_iocs_skips_malformed_fingerprints_keeps_valid_siblings():
+    alert = _alert(
+        file_hash=_SHA256,
+        raw_event={
+            "file": {
+                "fingerprints": [
+                    {"algorithm": "SHA-256", "value": _SHA256},  # valid primary
+                    {"algorithm": "SHA-1", "value": _SHA1},  # valid sibling
+                    {"algorithm": "MD5", "value": ""},  # empty -> skip
+                    {"algorithm": "MD5"},  # no value -> skip
+                    "not-a-dict",  # junk -> skip
+                    {"value": 12345},  # non-str -> skip
+                ]
+            }
+        },
+    )
+    hashes = {i["value"] for i in AlertEnricher.extract_iocs(alert) if i["ioc_type"] == "hash"}
+    assert hashes == {_SHA256, _SHA1}
+
+
+def test_extract_iocs_no_fingerprints_keeps_scalar_hash():
+    # Vendor-asserted / non-EDR alert: no raw_event fingerprints, scalar only.
+    items = AlertEnricher.extract_iocs(_alert(file_hash="abcd"))
+    assert [i for i in items if i["ioc_type"] == "hash"] == [{"ioc_type": "hash", "value": "abcd"}]
 
 
 def test_to_enrichments_malicious_result_produces_ti_hit_and_fires_scorer():
@@ -111,6 +173,35 @@ async def test_enrich_calls_bulk_endpoint(monkeypatch):
     enr = await _enricher().enrich(_alert(src_ip="1.2.3.4"))
     assert _fake_client_factory.last["url"].endswith("/enrich/bulk")
     assert enr["virustotal"]["hit"] is True
+
+
+@pytest.mark.asyncio
+async def test_enrich_carries_tenant_on_each_bulk_item(monkeypatch):
+    # The enrichment service's threatintel feed-lookup provider authenticates
+    # its service call with the tenant (and the enrichment cache is
+    # tenant-scoped), so every bulk item must declare the alert's tenant.
+    resp = _FakeResp(200, {"results": []})
+    monkeypatch.setattr("app.services.alert_enricher.httpx.AsyncClient", _fake_client_factory(resp))
+    alert = _alert(src_ip="1.2.3.4", domain="evil.test")
+    await _enricher().enrich(alert)
+    items = _fake_client_factory.last["json"]["items"]
+    assert items, "expected bulk items to be posted"
+    assert all(i.get("tenant_id") == str(alert.tenant_id) for i in items)
+
+
+@pytest.mark.asyncio
+async def test_enrich_authenticates_its_service_call(monkeypatch):
+    # The enrichment service authenticates callers (GHSA-qf6m-hgwv-65f9):
+    # the bulk call presents the service token and declares the alert's
+    # tenant on the platform header.
+    monkeypatch.setenv("AISOC_SERVICE_TOKEN", "svc-token-under-test")
+    resp = _FakeResp(200, {"results": []})
+    monkeypatch.setattr("app.services.alert_enricher.httpx.AsyncClient", _fake_client_factory(resp))
+    alert = _alert(src_ip="1.2.3.4")
+    await _enricher().enrich(alert)
+    headers = _fake_client_factory.last["headers"]
+    assert headers.get("Authorization") == "Bearer svc-token-under-test"
+    assert headers.get("X-AiSOC-Tenant-ID") == str(alert.tenant_id)
 
 
 @pytest.mark.asyncio

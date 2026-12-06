@@ -57,6 +57,7 @@ from app.models.investigation import (
 )
 from app.models.published_replay import PublishedReplay
 from app.models.tenant import Tenant, User
+from app.services.case_status import CLOSED, INVESTIGATING, NEW, RESOLVED, TRIAGED
 from app.services.replay_redaction import build_redacted_snapshot
 
 # Deterministic random for reproducible seeds.
@@ -1538,8 +1539,13 @@ def _make_alert(tenant_id: uuid.UUID, when: datetime) -> Alert:
 
 def _make_case(tenant_id: uuid.UUID, idx: int, when: datetime, alert_ids: list[uuid.UUID]) -> Case:
     severity = _rng.choices(_SEVERITIES, weights=[20, 35, 30, 15])[0]
+    # Drawn from the schema's own vocabulary (`app.services.case_status`,
+    # enforced by the `aisoc_cases` CHECK from migration 012). This used to
+    # pick from the pre-consolidation `cases` words — "open" / "in_progress" /
+    # "pending" — which migration 083's consolidation turned into CHECK
+    # violations, so `make demo` failed on the first such case (75% of picks).
     status = _rng.choices(
-        ["open", "in_progress", "pending", "resolved", "closed"],
+        [NEW, INVESTIGATING, TRIAGED, RESOLVED, CLOSED],
         weights=[30, 35, 10, 15, 10],
     )[0]
     techniques = _pick_techniques(2)
@@ -1625,7 +1631,15 @@ async def _ensure_user(session, tenant: Tenant) -> User:
     stale email like the old ``demo@aisoc.local``, or a different password),
     bring it back into sync rather than skipping. This keeps re-seeds idempotent
     *and* self-healing against drift introduced by previous schema decisions.
+
+    The published demo credentials belong only to the canonical demo tenant.
+    Refuse any other tenant before reading or mutating the deterministic user:
+    this helper is imported by seed-data consumers, and moving that user into a
+    managed tenant would expose a known wildcard login there.
     """
+    if tenant.id != DEMO_TENANT_ID:
+        raise ValueError("demo credentials may only be seeded into the canonical demo tenant")
+
     result = await session.execute(select(User).where(User.id == DEMO_USER_ID))
     user = result.scalar_one_or_none()
     hashed = get_password_hash("aisoc-demo")
@@ -1682,8 +1696,10 @@ def _make_synthetic_case(tenant_id: uuid.UUID, idx: int, when: datetime, alert_i
     techniques = [{"id": t_id, "name": next((t[3] for t in _TECHNIQUES if t[2] == t_id), t_id)} for t_id in technique_ids]
 
     severity = _rng.choices(_SEVERITIES, weights=[25, 40, 25, 10])[0]
+    # Same vocabulary rule as `_make_case` above: the `aisoc_cases` CHECK
+    # admits only the console's states, not the pre-consolidation words.
     status = _rng.choices(
-        ["open", "in_progress", "pending", "resolved", "closed"],
+        [NEW, INVESTIGATING, TRIAGED, RESOLVED, CLOSED],
         weights=[30, 35, 10, 15, 10],
     )[0]
 
@@ -1745,10 +1761,16 @@ _TECHNIQUE_NAMES: dict[str, str] = {
 
 
 def _alert_status_for_case(case_status: str) -> str:
-    """Map ORM case status to a sensible Alert.status for realistic incidents."""
+    """Map case status to a sensible Alert.status for realistic incidents.
+
+    Keys are the live case vocabulary (`app.services.case_status`); the
+    pre-consolidation words this used to key on ("open", "in_progress") are
+    states no case can carry any more.
+    """
     return {
-        "in_progress": "investigating",
-        "open": "triaged",
+        "new": "new",
+        "triaged": "triaged",
+        "investigating": "investigating",
         "contained": "investigating",
         "resolved": "resolved",
         "closed": "resolved",
@@ -3258,10 +3280,34 @@ async def _reanchor_demo_data(session, tenant: Tenant) -> float:
     return shift_seconds
 
 
+# Two seeders race on every `pnpm aisoc:demo` boot by design: the compose
+# file's one-shot `seed` container fires when the api turns healthy, and the
+# orchestrator re-runs the seeder as a safety net moments later. Both open
+# their transaction, both SELECT the demo tenant, both see nothing (neither
+# has committed), and both INSERT — the loser dies with `duplicate key value
+# violates unique constraint "tenants_pkey"`, which is exactly what the two
+# release-day console-visuals runs on issue #2172 logged. The fix is to
+# serialize whole seed runs, not to sprinkle ON CONFLICT over every insert:
+# a transaction-scoped advisory lock makes the second seeder wait out the
+# first and then see a fully seeded database, so its run is the no-op the
+# idempotency checks were always written to produce. The lock key is an
+# arbitrary constant; it only has to be the same in every seeder.
+_SEED_ADVISORY_LOCK_KEY = 0x41534F43  # "ASOC"
+
+
+async def _acquire_seed_lock(session) -> None:
+    """Serialize concurrent seed runs (transaction-scoped, self-releasing)."""
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:key)"),
+        {"key": _SEED_ADVISORY_LOCK_KEY},
+    )
+
+
 async def _run_full_seed() -> None:
     print("[seed] connecting to database…", flush=True)
     async with AsyncSessionLocal() as session:
         try:
+            await _acquire_seed_lock(session)
             tenant = await _ensure_tenant(session)
             user = await _ensure_user(session, tenant)
             new_connectors = await _seed_connectors(session, tenant)
@@ -3294,6 +3340,7 @@ async def _run_quick_seed(clock: datetime) -> None:
     print(f"[seed] --demo-quick mode (clock={clock.isoformat()})", flush=True)
     async with AsyncSessionLocal() as session:
         try:
+            await _acquire_seed_lock(session)
             tenant = await _ensure_tenant(session)
             user = await _ensure_user(session, tenant)
             connectors = await _seed_demo_quick_connectors(session, tenant, clock=clock)

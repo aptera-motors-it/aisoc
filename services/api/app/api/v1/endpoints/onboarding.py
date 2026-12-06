@@ -153,7 +153,7 @@ async def onboarding_status(
             label="Connect a data source",
             done=connectors > 0,
             why=("AiSOC triages what your tools already see. Until something is connected there is nothing for it to work on."),
-            href="/onboarding",
+            href="/connectors",
             detail=(f"{connectors} connected" if connectors else "Nothing connected yet"),
         ),
         SetupStep(
@@ -180,7 +180,8 @@ async def onboarding_status(
             why=(
                 "A model ships with AiSOC and runs on CPU, so triage works out of the box. "
                 "It is also the slowest option: a GPU or your own provider is usually "
-                "faster, and both take one step."
+                "faster. The provider half is configurable right here -- any AI lab, "
+                "any cloud-hosted model, or your own endpoint."
             ),
             href=None,
             detail=("Using your own provider" if byok else "Using the bundled local model"),

@@ -17,7 +17,7 @@ import { CONNECTOR_COUNT } from '@/data/connectorCount';
 
 export const metadata: Metadata = {
   title: 'Pricing — AiSOC',
-  description: `Three tiers — Community (free, self-host the full ${CONNECTOR_COUNT}-connector stack), Team (managed waitlist), and Enterprise (sovereign + air-gap + 24×7). MIT-licensed, no enterprise binary, no closed components.`,
+  description: `Three tiers — Community (free, self-host the full ${CONNECTOR_COUNT}-connector stack), Team (managed waitlist), and Enterprise (sovereign + air-gap + 24×7). AGPL-3.0-licensed, no enterprise binary, no closed components.`,
   alternates: { canonical: '/pricing' },
   openGraph: {
     title: 'AiSOC pricing — free to self-host, pay only when we host',
@@ -44,7 +44,7 @@ const TIERS: ReadonlyArray<Tier> = [
     id: 'community',
     name: 'Community',
     price: 'Free',
-    tagline: 'Self-host the full stack. MIT licence, no asterisks.',
+    tagline: 'Self-host the full stack. AGPL-3.0 licence, no asterisks.',
     includes: [
       `All ${CONNECTOR_COUNT} first-party connectors`,
       'All native detection rules + imported tiers',
@@ -70,7 +70,7 @@ const TIERS: ReadonlyArray<Tier> = [
     name: 'Team',
     price: 'Waitlist',
     cadence: 'monthly · seats',
-    tagline: 'We host it. You log in. Same MIT stack, none of the ops.',
+    tagline: 'We host it. You log in. Same AGPL-3.0 stack, none of the ops.',
     recommended: true,
     includes: [
       'Everything in Community',
@@ -101,7 +101,7 @@ const TIERS: ReadonlyArray<Tier> = [
     ],
     cta: {
       label: 'Talk to us',
-      href: 'mailto:hello@tryaisoc.com?subject=AiSOC%20enterprise%20enquiry',
+      href: 'https://github.com/beenuar/AiSOC/discussions',
     },
   },
 ];
@@ -109,7 +109,7 @@ const TIERS: ReadonlyArray<Tier> = [
 const FAQS: Array<{ q: string; a: string }> = [
   {
     q: 'Is the open-source tier really feature-complete?',
-    a: 'Yes — every detection rule, connector, agent, playbook, and infrastructure module ships under MIT. The managed tier exists to absorb the ops burden (keys, backups, upgrades, on-call). There is no private fork that lags behind the public one.',
+    a: 'Yes — every detection rule, connector, agent, playbook, and infrastructure module ships under AGPL-3.0. The managed tier exists to absorb the ops burden (keys, backups, upgrades, on-call). There is no private fork that lags behind the public one.',
   },
   {
     q: 'What does "BYOK LLM" mean?',
@@ -121,7 +121,7 @@ const FAQS: Array<{ q: string; a: string }> = [
   },
   {
     q: 'How is the Team tier billed?',
-    a: 'Per-seat monthly, billed in advance. We open seats in waves so the waitlist tells you where you are. There is no enterprise binary you have to upgrade into — Team and Enterprise both run the same MIT source tree.',
+    a: 'Per-seat monthly, billed in advance. We open seats in waves so the waitlist tells you where you are. There is no enterprise binary you have to upgrade into — Team and Enterprise both run the same AGPL-3.0 source tree.',
   },
 ];
 
@@ -212,7 +212,7 @@ export default function PricingPage() {
             Free to self-host. Pay only when we host.
           </h1>
           <p className="mt-5 max-w-2xl text-base leading-relaxed text-gray-400">
-            Three tiers run the same MIT source tree — the price tag pays
+            Three tiers run the same AGPL-3.0 source tree — the price tag pays
             for the ops burden (keys, backups, upgrades, on-call), not
             for unlocked features. The full {CONNECTOR_COUNT}-connector
             catalogue, every detection rule, and every playbook ship in
