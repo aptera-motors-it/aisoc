@@ -29,7 +29,7 @@ def launch(env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
         runpy.run_path(str(START), run_name="__main__")
     assert len(captured) == 1
     path, args, captured_env = captured[0]
-    assert path == "/app/docker/prod_entrypoint.sh"
+    assert path == "/app/docker-entrypoint.sh"
     return args, captured_env
 
 
@@ -70,7 +70,7 @@ def test_cli_and_nonempty_settings_survive_unchanged():
     }
     args, env = launch(original)
     assert env == original
-    assert args == ["/app/docker/prod_entrypoint.sh", "--config", "/etc/litellm/config.yaml", "--port", "4000"]
+    assert args == ["/app/docker-entrypoint.sh", "--config", "/etc/litellm/config.yaml", "--port", "4000"]
 
 
 @pytest.mark.parametrize("disabled", ["true", "false"])
@@ -156,3 +156,28 @@ def test_host_profiles_are_an_explicit_readonly_mount():
     assert mount["target"] == "/root/.aws"
     assert mount["read_only"] is True
     assert mount["bind"]["create_host_path"] is False
+
+
+def test_falls_back_to_legacy_entrypoint_when_only_old_path_exists():
+    captured: list[tuple[str, list[str]]] = []
+
+    def execv(path: str, args: list[str]) -> None:
+        captured.append((path, args))
+
+    def fake_exists(path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> bool:
+        return os.fspath(path) == "/app/docker/prod_entrypoint.sh"
+
+    with (
+        patch.dict(os.environ, {}, clear=True),
+        patch("sys.argv", [str(START), "--config", "/etc/litellm/config.yaml", "--port", "4000"]),
+        patch("os.path.exists", fake_exists),
+        patch("os.execv", execv),
+    ):
+        runpy.run_path(str(START), run_name="__main__")
+
+    assert captured == [
+        (
+            "/app/docker/prod_entrypoint.sh",
+            ["/app/docker/prod_entrypoint.sh", "--config", "/etc/litellm/config.yaml", "--port", "4000"],
+        )
+    ]

@@ -82,7 +82,9 @@ def main() -> None:
         if name in os.environ and not os.environ[name].strip():
             os.environ[name] = ""
     # Preserve the image's own CLI / optional tracing setup and signal handling.
-    entrypoint = "/app/docker/prod_entrypoint.sh"
+    entrypoint = "/app/docker-entrypoint.sh"
+    if not os.path.exists(entrypoint) and os.path.exists("/app/docker/prod_entrypoint.sh"):
+        entrypoint = "/app/docker/prod_entrypoint.sh"
     os.execv(entrypoint, [entrypoint, *sys.argv[1:]])
 
 
